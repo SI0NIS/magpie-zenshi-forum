@@ -1,11 +1,18 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 export const ORIGIN = "https://zenshi.cc.cd";
 export const API = `${ORIGIN}/v1`;
+const MOBILE_API = "https://zenshi-h8pm.go.altare.global/v1";
+export const PRIMARY_GATEWAY = "primary";
+export const MOBILE_GATEWAY = "china-mobile";
 export const TZ = "Asia/Shanghai";
 export const SESSION_COOKIE = "zenshi_session";
 
 const META_TIMEOUT = 15_000;
+const MODEL_TIMEOUT = 6500;
+const MODEL_RETRY_DELAY = 250;
 const JSON_LIMIT = 2 * 1024 * 1024;
-const USER_AGENT = "magpie-zenshi-forum/0.1.0";
+const USER_AGENT = "magpie-zenshi-forum/0.1.1";
 const BROWSER_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -17,6 +24,29 @@ export class ZenshiError extends Error {
     if (expired) this.signIn = "expired";
     this.captcha = captcha;
   }
+}
+
+export function modelAPI(gateway = PRIMARY_GATEWAY) {
+  if (gateway === PRIMARY_GATEWAY) return API;
+  if (gateway === MOBILE_GATEWAY) return MOBILE_API;
+  throw new ZenshiError("无效的 Zenshi API 入口，请重新选择主站或官方备用入口");
+}
+
+function cancelledModelQuery() {
+  return new ZenshiError("Zenshi 模型列表查询已取消");
+}
+
+function retryableModelError(error) {
+  return (
+    error instanceof ZenshiError &&
+    !error.captcha &&
+    (error.status === 0 ||
+      error.status === 408 ||
+      (error.status >= 500 &&
+        error.status < 600 &&
+        error.status !== 501 &&
+        error.status !== 505))
+  );
 }
 
 export const safeError = (error, fallback) =>
@@ -198,7 +228,7 @@ function loginFailure(status, payload) {
   });
 }
 
-export function createAPI(fetchImpl, now) {
+export function createAPI(fetchImpl) {
   async function json(
     path,
     {
@@ -210,14 +240,19 @@ export function createAPI(fetchImpl, now) {
       params,
       signal,
       sessionRequest = false,
+      timeoutMs = META_TIMEOUT,
     } = {},
   ) {
     const url = new URL(path, ORIGIN);
-    if (url.origin !== ORIGIN) throw new ZenshiError("无效的 Zenshi 接口地址");
+    if (
+      url.origin !== ORIGIN &&
+      !(url.href === `${MOBILE_API}/models` && method === "GET" && !cookie)
+    )
+      throw new ZenshiError("无效的 Zenshi 接口地址");
     for (const [key, value] of Object.entries(params ?? {})) {
       url.searchParams.set(key, String(value));
     }
-    const siteRequest = path.startsWith("/api/");
+    const siteRequest = url.pathname.startsWith("/api/");
     const headers = {
       Accept: "application/json",
       "User-Agent": siteRequest ? BROWSER_USER_AGENT : USER_AGENT,
@@ -228,7 +263,7 @@ export function createAPI(fetchImpl, now) {
     if (cookie) headers.Cookie = cookie;
     if (bearer) headers.Authorization = `Bearer ${bearer}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    const timeout = AbortSignal.timeout(META_TIMEOUT);
+    const timeout = AbortSignal.timeout(timeoutMs);
     let response;
     try {
       response = await fetchImpl(url.href, {
@@ -275,7 +310,11 @@ export function createAPI(fetchImpl, now) {
         { status: response.status, captcha },
       );
     }
-    return { payload, refreshed: refreshedCookie(response, cookie) };
+    return {
+      payload,
+      status: response.status,
+      refreshed: refreshedCookie(response, cookie),
+    };
   }
 
   const control = (path, label, cookie, signal, params) =>
@@ -354,16 +393,55 @@ export function createAPI(fetchImpl, now) {
       return result.payload;
     },
 
-    async models(key, { signal } = {}) {
-      const { payload } = await json("/v1/models", {
-        label: "Zenshi 模型列表查询",
-        bearer: key,
-        signal,
-      });
-      if (!Array.isArray(payload?.data))
-        throw new ZenshiError("Zenshi 模型列表格式不符", {
-          status: 401,
+    async models(key, { gateway, signal } = {}) {
+      const endpoint = `${modelAPI(gateway)}/models`;
+      const request = () =>
+        json(endpoint, {
+          label: "Zenshi 模型列表查询",
+          bearer: key,
+          signal,
+          timeoutMs: MODEL_TIMEOUT,
         });
+      if (signal?.aborted) throw cancelledModelQuery();
+      let result;
+      try {
+        try {
+          result = await request();
+        } catch (error) {
+          if (signal?.aborted || !retryableModelError(error)) throw error;
+          // Retry the read once on the same documented gateway. A caller
+          // that cancelled the Magpie refresh must not start another request.
+          await delay(MODEL_RETRY_DELAY, undefined, { signal });
+          if (signal?.aborted) throw cancelledModelQuery();
+          result = await request();
+        }
+      } catch (error) {
+        if (signal?.aborted) throw cancelledModelQuery();
+        if (error?.status === 401 || (error?.status === 403 && !error.captcha))
+          throw new ZenshiError(
+            `Zenshi 拒绝了所选入口的模型列表请求（HTTP ${error.status}）；请检查 API Key 状态和权限`,
+            { status: error.status },
+          );
+        if (endpoint === `${API}/models` && retryableModelError(error))
+          throw new ZenshiError(
+            `${error.message}；可重新登录 API Key 账户并选择官方备用入口`,
+            { status: error.status },
+          );
+        throw error;
+      }
+      if (signal?.aborted) throw cancelledModelQuery();
+      const { payload, status } = result;
+      if (
+        !Array.isArray(payload?.data) ||
+        payload.error ||
+        payload.success === false
+      )
+        throw new ZenshiError(
+          "Zenshi 模型列表格式不符：未返回 OpenAI 模型清单",
+          {
+            status,
+          },
+        );
       const models = new Map();
       for (const item of payload.data) {
         const id =

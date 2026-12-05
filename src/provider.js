@@ -6,7 +6,10 @@ import {
   browserCookie,
   cny,
   createAPI,
+  MOBILE_GATEWAY,
+  modelAPI,
   ORIGIN,
+  PRIMARY_GATEWAY,
   safeError,
   secret,
   usageSummary,
@@ -120,11 +123,14 @@ async function readChatRequest(input, init) {
 
 function createModelCache(api, now) {
   const cache = new Map();
-  const fingerprint = (key) => createHash("sha256").update(key).digest("hex");
+  const fingerprint = (key, gateway) =>
+    createHash("sha256")
+      .update(`${modelAPI(gateway)}\0${key}`)
+      .digest("hex");
 
-  async function load(key) {
+  async function load(key, options) {
     try {
-      const models = await api.models(key);
+      const models = await api.models(key, options);
       return { models, status: models.size ? "ready" : "empty" };
     } catch (error) {
       return {
@@ -136,16 +142,16 @@ function createModelCache(api, now) {
   }
 
   return {
-    async get(key, { signal } = {}) {
+    async get(key, { gateway, signal } = {}) {
       if (signal?.aborted) throw new ZenshiError("Zenshi 查询已取消");
-      const id = fingerprint(key);
+      const id = fingerprint(key, gateway);
       const entry = cache.get(id);
       if (entry?.until > now()) {
         if (entry.value?.error) throw entry.value.error;
         return entry.value;
       }
       if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value);
-      const value = await load(key);
+      const value = await load(key, { gateway, signal });
       if (signal?.aborted) throw new ZenshiError("Zenshi 查询已取消");
       cache.set(id, {
         value,
@@ -154,8 +160,8 @@ function createModelCache(api, now) {
       if (value.error) throw value.error;
       return value;
     },
-    reject(key) {
-      cache.delete(fingerprint(key));
+    reject(key, gateway) {
+      cache.delete(fingerprint(key, gateway));
     },
   };
 }
@@ -182,10 +188,10 @@ function keyLine(key) {
   }`;
 }
 
-// Only the documented origin is reachable. Fetch and clock injection exists
-// for tests and is never driven by request data.
+// Only the documented gateways are reachable. Fetch and clock injection
+// exists for tests and is never driven by request data.
 export function createProvider({ fetch, attempts, now = Date.now }) {
-  const api = createAPI(fetch, now);
+  const api = createAPI(fetch);
   const modelCache = createModelCache(api, now);
   const checkin = createCheckin(api, attempts, now);
 
@@ -237,12 +243,17 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
     try {
       const key = secret(input?.apiKey);
       if (!key) throw new ZenshiError("缺少有效的 Zenshi API Key");
-      const snapshot = await modelCache.get(key, { signal });
+      const gateway = input?.gateway;
+      const snapshot = await modelCache.get(key, { gateway, signal });
       if (!snapshot.models.size)
         throw new ZenshiError(
-          "这把 Zenshi API Key 未列出任何模型；请检查 Key 状态与模型权限",
+          "这把 Zenshi API Key 在所选入口未列出任何模型；请检查 Key 状态与模型权限",
         );
-      return { type: "success", key };
+      return {
+        type: "success",
+        key,
+        ...(gateway === undefined ? {} : { metadata: { gateway } }),
+      };
     } catch (error) {
       return signInFailed(error);
     }
@@ -302,9 +313,13 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
         "zenshi_api_key_required",
       );
     }
+    const gateway = auth.metadata?.gateway;
     let listed;
     try {
-      listed = await modelCache.get(auth.key, { signal: request.signal });
+      listed = await modelCache.get(auth.key, {
+        gateway,
+        signal: request.signal,
+      });
     } catch (error) {
       return errorResponse(
         error?.status === 401 ? 401 : 502,
@@ -324,7 +339,9 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
 
     let upstream;
     try {
-      upstream = await fetch(`${API}/chat/completions`, {
+      // Magpie uses the canonical provider URL when building requests. Only
+      // the authenticated account's saved gateway can change the actual host.
+      upstream = await fetch(`${modelAPI(gateway)}/chat/completions`, {
         method: "POST",
         headers: {
           Accept: "text/event-stream, application/json",
@@ -359,7 +376,7 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
 
     void upstream.body?.cancel().catch(() => {});
     if (upstream.status === 401) {
-      modelCache.reject(auth.key);
+      modelCache.reject(auth.key, gateway);
       return errorResponse(
         401,
         "Zenshi 拒绝了所选 API Key；本次请求未重发",
@@ -557,7 +574,10 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
       id: ID,
       async models(provider, { auth, signal } = {}) {
         if (!auth || auth.type !== "api" || !secret(auth.key)) return {};
-        const snapshot = await modelCache.get(auth.key, { signal });
+        const snapshot = await modelCache.get(auth.key, {
+          gateway: auth.metadata?.gateway,
+          signal,
+        });
         if (!snapshot.models.size)
           throw new ZenshiError("这把 Zenshi API Key 未列出可用模型");
         return Object.fromEntries(
@@ -632,6 +652,27 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
           labels: { zh: "仅使用 Zenshi API Key" },
           placeholder: "粘贴 Zenshi API Key",
           prompts: [
+            {
+              type: "select",
+              key: "gateway",
+              message: "Zenshi API gateway for this key",
+              messages: { zh: "为这把 API Key 选择 Zenshi 接入入口" },
+              options: [
+                {
+                  value: PRIMARY_GATEWAY,
+                  label: "Primary · zenshi.cc.cd",
+                  labels: { zh: "主站 · zenshi.cc.cd" },
+                },
+                {
+                  value: MOBILE_GATEWAY,
+                  label:
+                    "Official China Mobile fallback · zenshi-h8pm.go.altare.global",
+                  labels: {
+                    zh: "官方中国移动备用入口 · zenshi-h8pm.go.altare.global",
+                  },
+                },
+              ],
+            },
             {
               type: "password",
               key: "apiKey",

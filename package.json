@@ -1,6 +1,6 @@
 {
   "name": "magpie-zenshi-forum",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zenshi provider for Magpie: browser-session login, CNY balance, usage, daily check-in and multi-key routing",
   "private": true,
   "type": "module",

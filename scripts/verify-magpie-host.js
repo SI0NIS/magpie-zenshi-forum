@@ -100,6 +100,16 @@ try {
   });
   assert.equal(prompt.type, "password");
   assert.match(prompt.placeholder, /Cookie/u);
+  const { prompt: gatewayPrompt } = await rpc("prompt", {
+    provider,
+    method: 2,
+    inputs: {},
+  });
+  assert.equal(gatewayPrompt.type, "select");
+  assert.deepEqual(
+    gatewayPrompt.options.map(({ value }) => value),
+    ["primary", "china-mobile"],
+  );
 
   const login = await rpc("apiKey", {
     provider,
@@ -137,11 +147,14 @@ try {
   assert.equal(keysPage.url, "https://zenshi.cc.cd/forum/api-keys?tab=keys");
 
   const apiAccounts = [];
-  for (const key of [SECRETS.primary, SECRETS.backup]) {
+  for (const [key, gateway] of [
+    [SECRETS.primary],
+    [SECRETS.backup, "china-mobile"],
+  ]) {
     const extra = await rpc("apiKey", {
       provider,
       method: 2,
-      inputs: { apiKey: key },
+      inputs: { apiKey: key, ...(gateway ? { gateway } : {}) },
       account: "new",
     });
     assert.equal(extra.ok, true, extra.error);
@@ -157,26 +170,35 @@ try {
   assert.ok(
     listed.models.every(({ npm }) => npm === "@ai-sdk/openai-compatible"),
   );
+  assert.deepEqual(
+    listed.accounts.find(({ key }) => key === apiAccounts[1]).models.sort(),
+    ["backup-model", "shared-model"],
+  );
 
-  const streamed = await rpc("fetch", {
-    provider,
-    account: apiAccounts[0],
-    model: "shared-model",
-    npm: "@ai-sdk/openai-compatible",
-    url: "https://zenshi.cc.cd/v1/chat/completions",
-    method: "POST",
-    headers: { cookie: "never-forward-this" },
-    body: Buffer.from(
-      JSON.stringify({
-        model: "shared-model",
-        messages: [{ role: "user", content: "synthetic" }],
-        stream: true,
-      }),
-    ).toString("base64"),
-  });
-  assert.equal(streamed.head.status, 200);
-  assert.match(streamed.head.headers["content-type"], /event-stream/);
-  assert.match(streamed.body, /\[DONE\]/);
+  for (const [account, model] of [
+    [apiAccounts[0], "shared-model"],
+    [apiAccounts[1], "backup-model"],
+  ]) {
+    const streamed = await rpc("fetch", {
+      provider,
+      account,
+      model,
+      npm: "@ai-sdk/openai-compatible",
+      url: "https://zenshi.cc.cd/v1/chat/completions",
+      method: "POST",
+      headers: { cookie: "never-forward-this" },
+      body: Buffer.from(
+        JSON.stringify({
+          model,
+          messages: [{ role: "user", content: "synthetic" }],
+          stream: true,
+        }),
+      ).toString("base64"),
+    });
+    assert.equal(streamed.head.status, 200);
+    assert.match(streamed.head.headers["content-type"], /event-stream/);
+    assert.match(streamed.body, /\[DONE\]/);
+  }
 
   const checked = await rpc("checkin", {
     provider,
@@ -194,11 +216,15 @@ try {
     "done",
   );
 
-  const rows = Object.values(JSON.parse(await readFile(authPath, "utf8")));
+  const stored = JSON.parse(await readFile(authPath, "utf8"));
+  const rows = Object.values(stored);
   assert.equal(rows.filter(({ type }) => type === "oauth").length, 1);
   assert.equal(rows.filter(({ type }) => type === "api").length, 2);
+  assert.deepEqual(stored[apiAccounts[1]].metadata, {
+    gateway: "china-mobile",
+  });
   console.log(
-    "Magpie Bun host smoke passed: browser-session login, account usage/actions, separate API-key accounts, model discovery, Chat SSE and daily check-in.",
+    "Magpie Bun host smoke passed: session and API-key accounts, retry after HTTP 502, opt-in backup model discovery and Chat SSE, usage and daily check-in.",
   );
 } finally {
   child.stdin.end();

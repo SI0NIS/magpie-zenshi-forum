@@ -1,6 +1,6 @@
 # Zenshi · Magpie 供应商插件
 
-版本 `0.1.0` · 供应商 ID `zenshi-forum` · 站点 [zenshi.cc.cd](https://zenshi.cc.cd/)
+版本 `0.1.1` · 供应商 ID `zenshi-forum` · 站点 [zenshi.cc.cd](https://zenshi.cc.cd/)
 
 这是解压即用、无 npm 运行依赖的 Magpie 供应商插件，使用 Magpie 原生的供应商登录、用量卡片、账户动作和每日签到调度。Zenshi 同时兼容 OpenAI 与 Anthropic 协议；本插件采用 OpenAI-compatible Chat Completions，由 Magpie 将 Codex Responses 请求转换为 Chat 请求。GitHub 仓库带有 `magpie-plugin` 标记，会出现在 Magpie 的 **Plugins → Discover → Unofficial**；也可以直接安装 `github:SI0NIS/magpie-zenshi-forum`。
 
@@ -25,6 +25,8 @@ Docker 部署可直接在容器内安装：
 ```sh
 docker exec magpie magpie plugin add github:SI0NIS/magpie-zenshi-forum
 ```
+
+已安装旧版时，在 Magpie 的「插件 → 已安装」中对 Zenshi 点「更新」，再刷新模型列表；已有 API Key 账户继续走主站，无需重新登录。只有要切换备用入口时，才需要重新登录该 Key 账户并选择入口。
 
 也可以下载 [GitHub Release](https://github.com/SI0NIS/magpie-zenshi-forum/releases) 中的 ZIP，解压后将 `magpie-zenshi-forum` 放入 Magpie 的持久配置卷。先核对容器名和挂载：
 
@@ -71,7 +73,7 @@ docker exec -it magpie magpie plugin login zenshi-forum 2
 docker exec -it magpie magpie plugin login zenshi-forum 3
 ```
 
-每把 Key 重复一次该命令，作为独立的 Magpie 账户保存。这样可以分别命名、启停、设置权重和路由，不需要把多把 Key 塞进同一个网页会话。插件会让每把 Key 调用 `/v1/models` 验证可用性，再按该 Key 实际列出的模型供 Magpie 路由。
+先选接入入口，再在隐藏提示中输入 Key。通常选 `https://zenshi.cc.cd/v1`；若主站持续超时或返回 502，可选 [Zenshi 文档](https://zenshi.cc.cd/forum/api-docs)列出的官方中国移动备用入口 `https://zenshi-h8pm.go.altare.global/v1`。该账户的查模型和推理均使用所选入口，插件不会自行把 Key 转到另一入口。每把 Key 可作为独立的 Magpie 账户添加，并分别命名、启停和设置路由。
 
 推荐账户结构：
 
@@ -112,13 +114,13 @@ docker exec magpie magpie quota action zenshi-forum/Zenshi-5 key-list
 
 ## 6. 模型和协议
 
-- 模型发现：`GET https://zenshi.cc.cd/v1/models`
-- 推理：`POST https://zenshi.cc.cd/v1/chat/completions`
+- 模型发现：对所选入口发 `GET /v1/models`，用 `Authorization: Bearer <key>` 读取该 Key 的实际模型清单。遇到网络超时或临时网关错误，只在同一入口重试一次；401、403、429、重定向和格式错误不会重试或切换入口。
+- 推理：对同一入口发 `POST /v1/chat/completions`。
 - 流式：原样转发 `text/event-stream`，响应不会携带上游 `Set-Cookie`。
 - 安全：拒绝非 Zenshi 源、非 Chat Completions 路径、GET、非法 JSON 和未列出模型；不转发请求方 Cookie/Authorization。
 - 失败：401、429、5xx 和重定向都不在同一生成请求上重试或切换 Key。
 
-如果 Magpie 或 Codex 的模型目录缓存尚未刷新，先刷新模型或重新读取供应商模型列表。网页会话账户不会用于模型推理；必须在 Magpie 中另加至少一个 API Key 账户。
+如果 Magpie 或 Codex 的模型目录缓存尚未刷新，先刷新模型或重新读取供应商模型列表。网页会话账户不能用于模型推理；必须在 Magpie 中另加至少一个 API Key 账户。[模型广场](https://zenshi.cc.cd/forum/models)展示的是公开/订阅模型池，并不代表某把 Key 有权调用的模型，因此不会作为 Key 目录的兜底。
 
 ## 7. 安全与数据位置
 
@@ -133,6 +135,7 @@ docker exec magpie magpie quota action zenshi-forum/Zenshi-5 key-list
 | 现象                          | 处理                                                                                                                 |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | 网页登录成功但没有模型        | 网页会话不能推理；用第三种登录方式添加 API Key 账户                                                                  |
+| 反复提示模型列表超时或 502    | 更新到 `0.1.1` 并刷新模型；若主站仍不可用，重新登录该 Key 账户并选择官方备用入口                                     |
 | 提示论坛账户尚未连接 API 账户 | 打开 `/forum/api-keys`，在网页点击“连接账户”                                                                         |
 | 密码登录被拒绝                | 账户可能启用二次验证、邮箱验证、Turnstile 或限流；改用网页 Cookie                                                    |
 | Cookie 已失效                 | 重新在浏览器登录并导入新的 `zenshi_session`                                                                          |
@@ -144,7 +147,7 @@ docker exec magpie magpie quota action zenshi-forum/Zenshi-5 key-list
 
 截至 2026-12-05：
 
-- 25 项离线测试通过，覆盖 Cookie 解析、密码登录、会话失效、余额/用量、Key 状态、模型发现、Chat/SSE、401/429/重定向、签到防重和文件导入。
+- 31 项离线测试通过，覆盖 Cookie 登录、余额/用量、模型发现、暂时性 502 重试、取消、官方备用入口选择、Chat/SSE、签到防重和文件导入。
 - 使用 Magpie `v0.1.5380`（提交 `b5a9a75eb31cc59f7b3ba42a8fd943481c8ef547`）的真实 Bun 插件宿主与模拟 Zenshi 服务完成联调。
 - 未使用真实账户执行生产登录、余额读取、推理或签到；生产验收仍需在用户控制的 Magpie Docker 与真实 Zenshi 账户中完成。
 

@@ -28,8 +28,9 @@
 
 ## 推理网关
 
-- Base URL：`https://zenshi.cc.cd/v1`
-- 未鉴权 `GET /v1/models` 返回 HTTP 401，错误类型为 `new_api_error`。
+- [官方 API 文档](https://zenshi.cc.cd/forum/api-docs)在浏览器初始化后以当前站点 origin 加 `/v1` 作为接入地址。HTML 中的 `http://localhost:3001/v1` 是服务端渲染占位，并非公网接入地址。
+- 主站 Base URL：`https://zenshi.cc.cd/v1`；文档另列中国移动直连备用入口 `https://zenshi-h8pm.go.altare.global/v1`。两处未鉴权 `GET /v1/models` 都曾返回 HTTP 401、类型为 `new_api_error`，也观察到临时 502。该探测只确认接口可达，不验证任何 Key 的模型权限。
+- 模型广场在浏览器中读取 `/api/platform/models?pool=public` 的 `models` 字段；该公开池不用于替代 `GET /v1/models` 的 Key 专属目录。
 - 当前选用的兼容面为 OpenAI Chat Completions：`POST /v1/chat/completions`。
 - Magpie 使用 `@ai-sdk/openai-compatible` 将 Codex Responses 请求转换为 Chat Completions，并原样保留 SSE。
 - 站点文档还声明 Anthropic Messages 兼容，但本插件不并行维护第二套协议适配，避免重复实现 Magpie 已提供的转换。

@@ -344,6 +344,168 @@ test("model discovery belongs to one API Key account and is empty for the accoun
   assert.equal(state.requests.length, 1);
 });
 
+test("model discovery retries a transient 502 on the same gateway and returns its Key-scoped list", async () => {
+  const { plugin, state } = setup();
+  const auth = { type: "api", key: SECRETS.primary };
+  state.intercept = (request) => {
+    if (state.requests.length === 1 && request.path === "/v1/models") {
+      return new Response("temporary gateway error", { status: 502 });
+    }
+  };
+  const models = await plugin.provider.models({}, { auth });
+  assert.deepEqual(Object.keys(models), ["shared-model", "primary-model"]);
+  assert.deepEqual(
+    state.requests.map(({ origin, path, method, bearer }) => [
+      origin,
+      path,
+      method,
+      bearer === SECRETS.primary,
+    ]),
+    [
+      [ORIGIN, "/v1/models", "GET", true],
+      [ORIGIN, "/v1/models", "GET", true],
+    ],
+  );
+});
+
+test("official backup is opt-in, rejects arbitrary gateways, and keeps catalogs and Chat on their chosen endpoints", async () => {
+  const { plugin, state } = setup();
+  const method = plugin.auth.methods[2];
+  const backup = "https://zenshi-h8pm.go.altare.global";
+  const gateway = "china-mobile";
+  const auth = { type: "api", key: SECRETS.primary };
+  assert.equal(method.prompts[0].type, "select");
+  const unknown = await method.authorize({
+    apiKey: auth.key,
+    gateway: "https://unexpected.invalid",
+  });
+  assert.equal(unknown.type, "failed");
+  assert.equal(state.requests.length, 0);
+  state.intercept = (request) => {
+    if (request.origin === backup && request.path === "/v1/models") {
+      return Response.json({ object: "list", data: [{ id: "mobile-model" }] });
+    }
+  };
+  const main = await plugin.provider.models({}, { auth });
+  assert.deepEqual(Object.keys(main), ["shared-model", "primary-model"]);
+  const login = await method.authorize({ apiKey: auth.key, gateway });
+  assert.equal(login.type, "success", login.error);
+  assert.deepEqual(login.metadata, { gateway });
+  const backupAuth = { ...auth, metadata: login.metadata };
+  const mobile = await plugin.provider.models({}, { auth: backupAuth });
+  assert.deepEqual(Object.keys(mobile), ["mobile-model"]);
+  const chat = await send(plugin, {
+    model: "mobile-model",
+    auth: () => backupAuth,
+  });
+  assert.equal(chat.status, 200);
+  await chat.text();
+  assert.deepEqual(Object.keys(await plugin.provider.models({}, { auth })), [
+    "shared-model",
+    "primary-model",
+  ]);
+  assert.deepEqual(
+    state.requests.map(({ origin, path }) => [origin, path]),
+    [
+      [ORIGIN, "/v1/models"],
+      [backup, "/v1/models"],
+      [backup, "/v1/chat/completions"],
+    ],
+  );
+  assert.ok(state.requests.every(({ headers }) => !headers.has("cookie")));
+});
+
+test("persistent gateway or transport errors stop after two reads and do not cache a successful empty catalog", async () => {
+  for (const failure of ["transport", 502]) {
+    const { plugin, state, advance } = setup();
+    const auth = { type: "api", key: SECRETS.primary };
+    state.intercept = () => {
+      if (failure === "transport")
+        throw new TypeError("synthetic connection failure");
+      return new Response(null, { status: failure });
+    };
+    await assert.rejects(plugin.provider.models({}, { auth }), /备用入口/);
+    assert.equal(state.requests.length, 2);
+    assert.ok(
+      state.requests.every(
+        ({ origin, path, method }) =>
+          origin === ORIGIN && path === "/v1/models" && method === "GET",
+      ),
+    );
+    await assert.rejects(plugin.provider.models({}, { auth }), /备用入口/);
+    assert.equal(state.requests.length, 2);
+    advance(5001);
+    state.intercept = null;
+    const models = await plugin.provider.models({}, { auth });
+    assert.deepEqual(Object.keys(models), ["shared-model", "primary-model"]);
+    assert.equal(state.requests.length, 3);
+  }
+});
+
+test("model discovery does not retry 401, 403, 429, redirects or silently consult the public catalog", async () => {
+  for (const status of [401, 403, 429, 307]) {
+    const { plugin, state } = setup();
+    state.intercept = () =>
+      new Response(null, {
+        status,
+        headers: { Location: "https://unexpected.invalid/v1/models" },
+      });
+    await assert.rejects(
+      plugin.provider.models(
+        {},
+        { auth: { type: "api", key: SECRETS.primary } },
+      ),
+      (error) =>
+        error.status === status && !error.message.includes(SECRETS.primary),
+    );
+    assert.deepEqual(
+      state.requests.map(({ origin, path }) => [origin, path]),
+      [[ORIGIN, "/v1/models"]],
+    );
+  }
+});
+
+test("malformed model JSON is not mislabeled as an invalid Key or cached as an empty successful list", async () => {
+  const { plugin, state } = setup();
+  state.intercept = () => Response.json({ models: [{ name: "public-only" }] });
+  await assert.rejects(
+    plugin.provider.models({}, { auth: { type: "api", key: SECRETS.primary } }),
+    (error) => error.status === 200 && /格式/.test(error.message),
+  );
+  assert.equal(state.requests.length, 1);
+});
+
+test("an aborted model refresh stops without a retry and does not poison the next refresh", async () => {
+  const { state, options } = setup();
+  const ctl = new AbortController();
+  const auth = { type: "api", key: SECRETS.primary };
+  let networkSignal;
+  const cancellable = createProvider({
+    ...options,
+    async fetch(input, init) {
+      networkSignal = init.signal;
+      return options.fetch(input, init);
+    },
+  });
+  state.intercept = () => {
+    if (state.requests.length === 1) {
+      ctl.abort();
+      return new Response(null, { status: 503 });
+    }
+  };
+  await assert.rejects(
+    cancellable.provider.models({}, { auth, signal: ctl.signal }),
+    /取消/,
+  );
+  assert.equal(networkSignal.aborted, true);
+  assert.equal(state.requests.length, 1);
+  assert.deepEqual(
+    Object.keys(await cancellable.provider.models({}, { auth })),
+    ["shared-model", "primary-model"],
+  );
+  assert.equal(state.requests.length, 2);
+});
+
 test("Chat Completions SSE is passed through without incoming cookies or response cookies", async () => {
   const apiAuth = () => ({ type: "api", key: SECRETS.primary });
   const { plugin, state } = setup();

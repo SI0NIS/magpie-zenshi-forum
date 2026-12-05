@@ -144,7 +144,13 @@ export function createMock({ reset = RESET } = {}) {
 
   const fetch = async (input, init = {}) => {
     const url = new URL(input instanceof Request ? input.url : input);
-    if (url.origin !== ORIGIN)
+    if (
+      url.origin !== ORIGIN &&
+      !(
+        url.origin === "https://zenshi-h8pm.go.altare.global" &&
+        ["/v1/models", "/v1/chat/completions"].includes(url.pathname)
+      )
+    )
       throw new Error("the mock forbids requests outside Zenshi");
     const headers = new Headers(
       init.headers ?? (input instanceof Request ? input.headers : undefined),
@@ -154,6 +160,7 @@ export function createMock({ reset = RESET } = {}) {
     const body =
       init.body ?? (input instanceof Request ? await input.clone().text() : "");
     const record = {
+      origin: url.origin,
       path: url.pathname,
       method,
       headers,
