@@ -1,0 +1,470 @@
+export const ORIGIN = "https://zenshi.cc.cd";
+export const API = `${ORIGIN}/v1`;
+export const TZ = "Asia/Shanghai";
+export const SESSION_COOKIE = "zenshi_session";
+
+const META_TIMEOUT = 15_000;
+const JSON_LIMIT = 2 * 1024 * 1024;
+const USER_AGENT = "magpie-zenshi-forum/0.1.0";
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+
+export class ZenshiError extends Error {
+  constructor(message, { status = 0, expired = false, captcha = false } = {}) {
+    super(message);
+    this.name = "ZenshiError";
+    this.status = status;
+    if (expired) this.signIn = "expired";
+    this.captcha = captcha;
+  }
+}
+
+export const safeError = (error, fallback) =>
+  error instanceof ZenshiError ? error.message : fallback;
+
+export const amount = (value) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+
+export const cny = (value) =>
+  new Intl.NumberFormat("zh-CN", {
+    style: "currency",
+    currency: "CNY",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+
+export function secret(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return /^[\x21-\x7e]{12,8192}$/.test(text) ? text : "";
+}
+
+function cookieFromObject(value, depth = 0) {
+  if (!value || typeof value !== "object" || depth > 5) return "";
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = cookieFromObject(item, depth + 1);
+      if (found) return found;
+    }
+    return "";
+  }
+  if (
+    String(value.name ?? "").toLowerCase() === SESSION_COOKIE &&
+    typeof value.value === "string"
+  ) {
+    return cookieValue(value.value);
+  }
+  for (const [name, child] of Object.entries(value)) {
+    if (String(name).toLowerCase() === SESSION_COOKIE) {
+      if (typeof child === "string") return cookieValue(child);
+      const nested = cookieFromObject(child, depth + 1);
+      if (nested) return nested;
+    }
+    if (child && typeof child === "object") {
+      const nested = cookieFromObject(child, depth + 1);
+      if (nested) return nested;
+    } else if (typeof child === "string" && /^[\[{]/u.test(child.trim())) {
+      try {
+        const nested = cookieFromObject(JSON.parse(child), depth + 1);
+        if (nested) return nested;
+      } catch {
+        /* keep looking for another useful field */
+      }
+    }
+  }
+  return "";
+}
+
+function cookieValue(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return /^[\x21-\x7e]{16,8192}$/.test(text) && !/\r|\n/.test(text) ? text : "";
+}
+
+// Users can paste the browser's Cookie header, only the zenshi_session
+// pair, a cookie-export JSON file, or the bare HttpOnly cookie value. Other
+// cookies and unrelated browser data are deliberately discarded.
+export function browserCookie(value) {
+  const raw = typeof value === "string" ? value.trim().slice(0, 32_768) : "";
+  if (!raw || /\r|\n/.test(raw)) return "";
+
+  if (raw.startsWith("{") || raw.startsWith("[")) {
+    try {
+      const token = cookieFromObject(JSON.parse(raw));
+      return token ? `${SESSION_COOKIE}=${token}` : "";
+    } catch {
+      return "";
+    }
+  }
+
+  const header = raw.replace(/^cookie\s*:\s*/i, "");
+  const named = header.match(
+    new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}\\s*=\\s*([^;\\s]+)`, "i"),
+  );
+  if (named?.[1]) {
+    const token = cookieValue(named[1]);
+    return token ? `${SESSION_COOKIE}=${token}` : "";
+  }
+
+  // A full Cookie header with another site's names is not reinterpreted as
+  // one bare Zenshi token.
+  if (header.includes("=") || header.includes(";")) return "";
+  if (/^sk-/i.test(header) || /^bearer\s+/i.test(header)) return "";
+  const token = cookieValue(header);
+  return token ? `${SESSION_COOKIE}=${token}` : "";
+}
+
+export function refreshedCookie(response, fallback) {
+  let rows = [];
+  try {
+    const list = response.headers.getSetCookie?.();
+    if (Array.isArray(list)) rows = list;
+  } catch {
+    /* older fetch implementations expose only the combined header */
+  }
+  if (!rows.length) {
+    const combined = response.headers.get("set-cookie");
+    if (combined) rows = [combined];
+  }
+  for (const row of rows) {
+    const match = String(row).match(
+      new RegExp(`(?:^|,\\s*)${SESSION_COOKIE}=([^;,\\s]+)`, "i"),
+    );
+    if (match?.[1] && !/^["']?$/.test(match[1])) {
+      const token = cookieValue(match[1]);
+      if (token) return `${SESSION_COOKIE}=${token}`;
+    }
+  }
+  return fallback;
+}
+
+async function cancelBody(response) {
+  try {
+    await response.body?.cancel();
+  } catch {
+    /* response is no longer needed */
+  }
+}
+
+async function boundedJSON(response, label) {
+  let complete = false;
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new ZenshiError(`${label}响应没有 JSON 内容`, {
+      status: response.status,
+    });
+  }
+  try {
+    let bytes = 0;
+    let text = "";
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > JSON_LIMIT) throw new Error("too long");
+      text += decoder.decode(value, { stream: true });
+    }
+    const payload = JSON.parse(text + decoder.decode());
+    complete = true;
+    return payload;
+  } catch {
+    throw new ZenshiError(`${label}响应不是有效 JSON、内容过大或读取中断`, {
+      status: response.status,
+    });
+  } finally {
+    if (!complete) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+function loginFailure(status, payload) {
+  const code = String(payload?.error?.code ?? "").toLowerCase();
+  if (code === "invalid_credentials")
+    return new ZenshiError("Zenshi 账号或密码错误", { status });
+  if (/rate|too_many|limited/.test(code))
+    return new ZenshiError("Zenshi 登录尝试过于频繁，请稍后再试", { status });
+  if (
+    /turnstile|captcha|人机验证/i.test(
+      `${payload?.error?.code ?? ""} ${payload?.error?.message ?? ""}`,
+    )
+  )
+    return new ZenshiError(
+      "Zenshi 登录需要网页人机验证；请改用浏览器会话登录方式",
+      { status, captcha: true },
+    );
+  return new ZenshiError(`Zenshi 登录失败（HTTP ${status || "未知"}）`, {
+    status,
+  });
+}
+
+export function createAPI(fetchImpl, now) {
+  async function json(
+    path,
+    {
+      label,
+      method = "GET",
+      body,
+      cookie,
+      bearer,
+      params,
+      signal,
+      sessionRequest = false,
+    } = {},
+  ) {
+    const url = new URL(path, ORIGIN);
+    if (url.origin !== ORIGIN) throw new ZenshiError("无效的 Zenshi 接口地址");
+    for (const [key, value] of Object.entries(params ?? {})) {
+      url.searchParams.set(key, String(value));
+    }
+    const siteRequest = path.startsWith("/api/");
+    const headers = {
+      Accept: "application/json",
+      "User-Agent": siteRequest ? BROWSER_USER_AGENT : USER_AGENT,
+      ...(siteRequest ? { Referer: `${ORIGIN}/forum/api-keys` } : {}),
+    };
+    if (siteRequest && method !== "GET" && method !== "HEAD")
+      headers.Origin = ORIGIN;
+    if (cookie) headers.Cookie = cookie;
+    if (bearer) headers.Authorization = `Bearer ${bearer}`;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const timeout = AbortSignal.timeout(META_TIMEOUT);
+    let response;
+    try {
+      response = await fetchImpl(url.href, {
+        method,
+        headers,
+        redirect: "manual",
+        cache: "no-store",
+        signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    } catch {
+      throw new ZenshiError(
+        `${label}失败：请求中断、超时或容器无法连接 Zenshi`,
+      );
+    }
+    if (response.status >= 300 && response.status < 400) {
+      await cancelBody(response);
+      throw new ZenshiError(`${label}失败：Zenshi 返回重定向，未转发凭据`, {
+        status: response.status,
+      });
+    }
+    let payload;
+    try {
+      payload = await boundedJSON(response, label);
+    } catch (error) {
+      if (response.ok) throw error;
+    }
+    if (!response.ok) {
+      if (sessionRequest && response.status === 401) {
+        throw new ZenshiError("Zenshi 网页会话已失效，请重新登录", {
+          status: 401,
+          expired: true,
+        });
+      }
+      if (path === "/api/auth/login")
+        throw loginFailure(response.status, payload);
+      const captcha = /turnstile|captcha|人机验证/i.test(
+        `${payload?.error?.code ?? ""} ${payload?.error?.message ?? ""}`,
+      );
+      throw new ZenshiError(
+        captcha
+          ? `${label}需要网页人机验证，请到 Zenshi 网站操作`
+          : `${label}失败（HTTP ${response.status}）`,
+        { status: response.status, captcha },
+      );
+    }
+    return { payload, refreshed: refreshedCookie(response, cookie) };
+  }
+
+  const control = (path, label, cookie, signal, params) =>
+    json(path, { label, cookie, signal, params, sessionRequest: true });
+
+  return {
+    async session(cookie, { signal } = {}) {
+      const result = await json("/api/auth/session", {
+        label: "Zenshi 网页会话查询",
+        cookie,
+        signal,
+        sessionRequest: true,
+      });
+      const user = result.payload?.user;
+      if (!user || typeof user !== "object") {
+        throw new ZenshiError("Zenshi 网页会话已失效，请重新登录", {
+          status: 401,
+          expired: true,
+        });
+      }
+      return { user, cookie: result.refreshed };
+    },
+
+    async login(email, password, { signal } = {}) {
+      const result = await json("/api/auth/login", {
+        label: "Zenshi 密码登录",
+        method: "POST",
+        body: { email, password, turnstileToken: "" },
+        signal,
+      });
+      const data = result.payload;
+      if (data?.requiresTwoFactor === true) {
+        throw new ZenshiError(
+          "此 Zenshi 账户启用了二次验证；请改用浏览器会话登录方式",
+        );
+      }
+      if (data?.requiresEmailVerification === true) {
+        throw new ZenshiError("此 Zenshi 账户仍需邮箱验证；请先在网页完成验证");
+      }
+      if (!result.refreshed) {
+        throw new ZenshiError("Zenshi 登录未返回新的网页会话 Cookie");
+      }
+      return { cookie: result.refreshed };
+    },
+
+    account: (cookie, signal) =>
+      control(
+        "/api/forum/platform/account",
+        "Zenshi 账户与余额查询",
+        cookie,
+        signal,
+      ),
+
+    usage: (cookie, period, signal) =>
+      control("/api/forum/platform/usage", "Zenshi 用量查询", cookie, signal, {
+        period,
+      }),
+
+    checkinStatus: (cookie, signal) =>
+      control(
+        "/api/forum/daily-checkin",
+        "Zenshi 签到状态查询",
+        cookie,
+        signal,
+      ),
+
+    async claim(cookie, { signal } = {}) {
+      const result = await json("/api/forum/daily-checkin", {
+        label: "Zenshi 签到",
+        method: "POST",
+        body: {},
+        cookie,
+        signal,
+        sessionRequest: true,
+      });
+      return result.payload;
+    },
+
+    async models(key, { signal } = {}) {
+      const { payload } = await json("/v1/models", {
+        label: "Zenshi 模型列表查询",
+        bearer: key,
+        signal,
+      });
+      if (!Array.isArray(payload?.data))
+        throw new ZenshiError("Zenshi 模型列表格式不符", {
+          status: 401,
+        });
+      const models = new Map();
+      for (const item of payload.data) {
+        const id =
+          typeof item === "string"
+            ? item
+            : typeof item?.id === "string"
+              ? item.id
+              : "";
+        if (
+          !/^[a-zA-Z0-9][a-zA-Z0-9._:/@+\-]{0,199}$/.test(id) ||
+          models.has(id)
+        )
+          continue;
+        const name =
+          typeof item?.display_name === "string" &&
+          /^[\p{L}\p{N} ._:/@+\-()]{1,160}$/u.test(item.display_name.trim())
+            ? item.display_name.trim()
+            : id;
+        models.set(id, name);
+      }
+      return models;
+    },
+  };
+}
+
+const dayFormat = new Intl.DateTimeFormat("en-CA", {
+  timeZone: TZ,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+export function shanghaiDay(ts = Date.now()) {
+  const parts = Object.fromEntries(
+    dayFormat.formatToParts(ts).map(({ type, value }) => [type, value]),
+  );
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+export function nextShanghaiReset(ts = Date.now()) {
+  const day = shanghaiDay(ts);
+  return Date.parse(`${day}T00:00:00+08:00`) + 86_400_000;
+}
+
+export function usageSummary(payload) {
+  const data = payload?.usage ?? payload ?? {};
+  const rows = Array.isArray(data.models) ? data.models : [];
+  let requests = amount(data.totalRequests ?? data.requests);
+  let input = amount(data.totalInputTokens ?? data.inputTokens);
+  let output = amount(data.totalOutputTokens ?? data.outputTokens);
+  let spend = amount(data.totalSpendCny ?? data.spendCny);
+
+  if (rows.length) {
+    const sums = rows.reduce(
+      (total, row) => {
+        for (const [field, source] of [
+          ["requests", "requests"],
+          ["input", "inputTokens"],
+          ["output", "outputTokens"],
+          ["spend", "spendCny"],
+        ]) {
+          const value = amount(row?.[source]);
+          if (value === undefined) continue;
+          total[field] += value;
+          total.seen[field] = true;
+        }
+        return total;
+      },
+      {
+        requests: 0,
+        input: 0,
+        output: 0,
+        spend: 0,
+        seen: { requests: false, input: false, output: false, spend: false },
+      },
+    );
+    if (requests === undefined && sums.seen.requests) requests = sums.requests;
+    if (input === undefined && sums.seen.input) input = sums.input;
+    if (output === undefined && sums.seen.output) output = sums.output;
+    if (spend === undefined && sums.seen.spend) spend = sums.spend;
+  }
+
+  const fields = [];
+  if (requests !== undefined)
+    fields.push(`${requests.toLocaleString("en-US")} 次`);
+  const tokens = (input ?? 0) + (output ?? 0);
+  if (input !== undefined || output !== undefined)
+    fields.push(`${tokens.toLocaleString("en-US")} tokens`);
+  if (spend !== undefined) fields.push(`${cny(spend)}`);
+  return { text: fields.join(" · "), requests, input, output, spend };
+}
+
+export function activeKeys(keys) {
+  if (!Array.isArray(keys)) return [];
+  return keys.filter((key) => {
+    const status = String(key?.status ?? key?.state ?? "").toLowerCase();
+    if (key?.enabled === false) return false;
+    if (key?.enabled === true) return true;
+    if (!status) return true;
+    return !/(disabled|revoked|expired|inactive|deleted|exhausted)/.test(
+      status,
+    );
+  });
+}

@@ -1,0 +1,38 @@
+{
+  "name": "magpie-zenshi-forum",
+  "version": "0.1.0",
+  "description": "Zenshi provider for Magpie: browser-session login, CNY balance, usage, daily check-in and multi-key routing",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "exports": "./index.js",
+  "keywords": [
+    "magpie-plugin",
+    "magpie",
+    "zenshi",
+    "openai-compatible",
+    "provider"
+  ],
+  "homepage": "https://github.com/SI0NIS/magpie-zenshi-forum#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SI0NIS/magpie-zenshi-forum.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SI0NIS/magpie-zenshi-forum/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "magpie": {
+    "name": "Zenshi",
+    "icon": "https://zenshi.cc.cd/zenshi-forum-logo.png",
+    "summary": {
+      "en": "Zenshi OpenAI-compatible provider with browser-session login, live CNY balance and usage, daily check-in and multi-key routing.",
+      "zh": "Zenshi 供应商：网页会话登录、人民币余额与用量、每日签到，以及多 API Key 路由。"
+    }
+  }
+}
