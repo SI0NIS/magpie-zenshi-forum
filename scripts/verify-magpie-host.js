@@ -140,12 +140,14 @@ try {
   assert.match(accountUsage.balance, /21\.50/);
   assert.equal(accountUsage.actions.length, 4);
   assert.match(accountUsage.windows[3].display, /1 把可用 \/ 4 把已登记/);
-  const week = await rpc("action", {
+  assert.match(accountUsage.windows[4].display, /本账户未开启/);
+  const summary = await rpc("action", {
     provider,
     account: oauthAccount,
-    id: "week",
+    id: "usage-summary",
   });
-  assert.match(week.message, /9 次/);
+  assert.match(summary.message, /近 7 天.*9 次/);
+  assert.match(summary.message, /近 30 天.*9 次/);
   const keysPage = await rpc("action", {
     provider,
     account: oauthAccount,
@@ -244,6 +246,19 @@ try {
   });
   assert.match(combinedUsage.balance, /21\.50/);
   assert.equal(combinedUsage.actions.length, 4);
+  assert.match(combinedUsage.windows[4].display, /本账户未开启/);
+
+  const enabledDaily = await rpc("action", {
+    provider,
+    account: combinedAccount,
+    id: "daily-automation",
+  });
+  assert.match(enabledDaily.message, /已为本账户开启/);
+  const enabledUsage = await rpc("usage", {
+    provider,
+    account: combinedAccount,
+  });
+  assert.match(enabledUsage.windows[4].display, /本账户已开启/);
 
   const checked = await rpc("checkin", {
     provider,
@@ -251,6 +266,8 @@ try {
   });
   assert.equal(checked.outcome, "claimed", checked.message);
   assert.equal(checked.credit, 0.41);
+  assert.match(checked.message, /AI 资讯已发布/);
+  assert.match(checked.message, /宝箱开启 3 次/);
   assert.equal(
     (
       await rpc("checkin", {
@@ -289,7 +306,7 @@ try {
     gateway: "china-mobile",
   });
   console.log(
-    "Magpie Bun host smoke passed: session and API-key accounts, retry after HTTP 502, opt-in backup model discovery and Chat SSE, usage and daily check-in.",
+    "Magpie Bun host smoke passed: session/API-key accounts, retry after HTTP 502, backup gateways, Chat SSE, per-account opt-in AI post with generated image, and all free raffle draws.",
   );
 } finally {
   child.stdin.end();

@@ -12,17 +12,26 @@ const META_TIMEOUT = 15_000;
 const MODEL_TIMEOUT = 6500;
 const MODEL_RETRY_DELAY = 250;
 const JSON_LIMIT = 2 * 1024 * 1024;
-const USER_AGENT = "magpie-zenshi-forum/0.1.1";
+const USER_AGENT = "magpie-zenshi-forum/0.1.3";
 const BROWSER_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 export class ZenshiError extends Error {
-  constructor(message, { status = 0, expired = false, captcha = false } = {}) {
+  constructor(
+    message,
+    {
+      status = 0,
+      expired = false,
+      captcha = false,
+      uncertain = false,
+    } = {},
+  ) {
     super(message);
     this.name = "ZenshiError";
     this.status = status;
     if (expired) this.signIn = "expired";
     this.captcha = captcha;
+    this.uncertain = uncertain;
   }
 }
 
@@ -262,8 +271,12 @@ export function createAPI(fetchImpl) {
       headers.Origin = ORIGIN;
     if (cookie) headers.Cookie = cookie;
     if (bearer) headers.Authorization = `Bearer ${bearer}`;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const formBody =
+      typeof FormData !== "undefined" && body instanceof FormData;
+    if (body !== undefined && !formBody)
+      headers["Content-Type"] = "application/json";
     const timeout = AbortSignal.timeout(timeoutMs);
+    const mutating = method !== "GET" && method !== "HEAD";
     let response;
     try {
       response = await fetchImpl(url.href, {
@@ -272,11 +285,15 @@ export function createAPI(fetchImpl) {
         redirect: "manual",
         cache: "no-store",
         signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...(body === undefined
+          ? {}
+          : { body: formBody ? body : JSON.stringify(body) }),
       });
     } catch {
+      if (signal?.aborted) throw new ZenshiError(`${label}已取消`);
       throw new ZenshiError(
         `${label}失败：请求中断、超时或容器无法连接 Zenshi`,
+        { uncertain: mutating },
       );
     }
     if (response.status >= 300 && response.status < 400) {
@@ -289,7 +306,10 @@ export function createAPI(fetchImpl) {
     try {
       payload = await boundedJSON(response, label);
     } catch (error) {
-      if (response.ok) throw error;
+      if (response.ok) {
+        if (mutating && error instanceof ZenshiError) error.uncertain = true;
+        throw error;
+      }
     }
     if (!response.ok) {
       if (sessionRequest && response.status === 401) {
@@ -391,6 +411,149 @@ export function createAPI(fetchImpl) {
         sessionRequest: true,
       });
       return result.payload;
+    },
+
+    async raffle(cookie, signal) {
+      const result = await control(
+        "/api/forum/raffle",
+        "Zenshi 点数宝箱状态查询",
+        cookie,
+        signal,
+      );
+      return { raffle: result.payload, cookie: result.refreshed };
+    },
+
+    async drawRaffle(cookie, { signal } = {}) {
+      const result = await json("/api/forum/raffle/draw", {
+        label: "Zenshi 点数宝箱开启",
+        method: "POST",
+        body: {},
+        cookie,
+        signal,
+        sessionRequest: true,
+        timeoutMs: 30_000,
+      });
+      return { result: result.payload, cookie: result.refreshed };
+    },
+
+    async uploadMedia(
+      cookie,
+      { bytes, contentType, filename, signal } = {},
+    ) {
+      const allowed = new Map([
+        ["image/jpeg", "jpg"],
+        ["image/png", "png"],
+        ["image/webp", "webp"],
+        ["image/gif", "gif"],
+      ]);
+      const type = String(contentType ?? "")
+        .split(";", 1)[0]
+        .trim()
+        .toLowerCase();
+      const extension = allowed.get(type);
+      if (!extension || !ArrayBuffer.isView(bytes) || !bytes.byteLength)
+        throw new ZenshiError("AI 资讯配图格式无效，未上传");
+      if (bytes.byteLength > 10 * 1024 * 1024)
+        throw new ZenshiError("AI 资讯配图超过 10 MB，未上传");
+      const safeName =
+        typeof filename === "string" &&
+        /^[a-zA-Z0-9._-]{1,80}$/.test(filename)
+          ? filename
+          : `ai-daily.${extension}`;
+      const form = new FormData();
+      form.append("file", new Blob([bytes], { type }), safeName);
+      const result = await json("/api/forum/media", {
+        label: "Zenshi 资讯配图上传",
+        method: "POST",
+        body: form,
+        cookie,
+        signal,
+        sessionRequest: true,
+        timeoutMs: 30_000,
+      });
+      const media = result.payload?.media;
+      if (
+        !media ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(String(media.id ?? ""))
+      )
+        throw new ZenshiError("Zenshi 配图上传响应格式不符，未发帖");
+      return { media, cookie: result.refreshed };
+    },
+
+    async createPost(
+      cookie,
+      { content, mediaIds = [], board = "feed", signal } = {},
+    ) {
+      const text = typeof content === "string" ? content.trim() : "";
+      if (!text)
+        throw new ZenshiError("AI 资讯正文为空，未发帖");
+      const visible = [...text].length;
+      if (visible < 100)
+        throw new ZenshiError("AI 资讯正文少于 100 字符，未发帖");
+      if (visible > 1800)
+        throw new ZenshiError("AI 资讯正文超过 1800 字符，未发帖");
+      if (
+        !Array.isArray(mediaIds) ||
+        !mediaIds.length ||
+        mediaIds.length > 4 ||
+        new Set(mediaIds).size !== mediaIds.length ||
+        mediaIds.some(
+          (id) => !/^[a-zA-Z0-9_-]{1,128}$/u.test(String(id ?? "")),
+        )
+      )
+        throw new ZenshiError("AI 资讯配图数量无效，未发帖");
+      if (board !== "feed")
+        throw new ZenshiError("AI 资讯仅允许发布到论坛动态区");
+      const result = await json("/api/forum/posts", {
+        label: "Zenshi AI 资讯发帖",
+        method: "POST",
+        body: {
+          content: text,
+          mediaIds,
+          board,
+          helpRequest: undefined,
+          location: undefined,
+          contentWarning: undefined,
+          scheduledAt: undefined,
+          poll: undefined,
+        },
+        cookie,
+        signal,
+        sessionRequest: true,
+        timeoutMs: 30_000,
+      });
+      const post = result.payload?.post;
+      if (
+        !post ||
+        typeof post !== "object" ||
+        !/^[a-zA-Z0-9_-]{1,128}$/u.test(String(post.id ?? "")) ||
+        !["APPROVED", "PENDING"].includes(
+          String(post.status ?? "").toUpperCase(),
+        )
+      )
+        throw new ZenshiError("Zenshi 发帖响应格式不符，请到论坛核对", {
+          uncertain: true,
+        });
+      return { post, cookie: result.refreshed };
+    },
+
+    async forumPost(cookie, id, { signal } = {}) {
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(String(id ?? "")))
+        throw new ZenshiError("Zenshi 帖子 ID 无效");
+      const result = await control(
+        `/api/forum/posts/${id}`,
+        "Zenshi 帖子回读",
+        cookie,
+        signal,
+      );
+      const post = result.payload?.post;
+      if (
+        !post ||
+        typeof post !== "object" ||
+        !/^[a-zA-Z0-9_-]{1,128}$/u.test(String(post.id ?? ""))
+      )
+        throw new ZenshiError("Zenshi 帖子回读格式不符");
+      return { post, cookie: result.refreshed };
     },
 
     async models(key, { gateway, signal } = {}) {

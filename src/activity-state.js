@@ -1,0 +1,234 @@
+import { createHash, randomBytes } from "node:crypto";
+import {
+  mkdir,
+  open,
+  readFile,
+  rename,
+  stat,
+  unlink,
+} from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { ZenshiError } from "./api.js";
+
+function accountHash(accountId) {
+  if (
+    typeof accountId !== "string" ||
+    !/^Zenshi-[a-zA-Z0-9_.:-]{1,200}$/u.test(accountId)
+  )
+    throw new ZenshiError("无法识别 Zenshi 账户，未修改每日任务");
+  return createHash("sha256").update(accountId).digest("hex");
+}
+
+function assertDay(day) {
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(String(day ?? "")))
+    throw new ZenshiError("北京时间日期无效，未执行每日任务");
+}
+
+function assertKind(kind) {
+  if (kind !== "post" && kind !== "draw")
+    throw new ZenshiError("每日任务类型无效");
+}
+
+async function readJSON(path, missingValue) {
+  let text;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return missingValue;
+    throw new ZenshiError("无法读取每日任务状态");
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ZenshiError("每日任务状态文件损坏，已停止自动写入");
+  }
+}
+
+async function atomicJSON(path, value) {
+  const suffix = `${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
+  const temporary = `${path}.${suffix}.tmp`;
+  try {
+    let file;
+    try {
+      file = await open(temporary, "wx", 0o600);
+      await file.writeFile(`${JSON.stringify(value, null, 2)}\n`);
+      await file.sync();
+    } finally {
+      await file?.close();
+    }
+    await rename(temporary, path);
+  } catch (error) {
+    try {
+      await unlink(temporary);
+    } catch {
+      /* best-effort cleanup */
+    }
+    throw error;
+  }
+}
+
+export function createActivityStore(directory) {
+  const root =
+    typeof directory === "string" && isAbsolute(directory)
+      ? join(directory, "zenshi-forum", "daily-activity")
+      : undefined;
+
+  function requireRoot() {
+    if (!root)
+      throw new ZenshiError("Magpie 配置目录不可用，未修改每日任务");
+    return root;
+  }
+
+  async function ensureRoot() {
+    const path = requireRoot();
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    return path;
+  }
+
+  function dayPath(accountId, day, kind, extension = "json") {
+    assertDay(day);
+    assertKind(kind);
+    return join(
+      requireRoot(),
+      `${accountHash(accountId)}-${day}-${kind}.${extension}`,
+    );
+  }
+
+  function lastNewsPath(accountId) {
+    return join(requireRoot(), `${accountHash(accountId)}.last-news.json`);
+  }
+
+  function enabledPath(accountId) {
+    return join(requireRoot(), `${accountHash(accountId)}.enabled`);
+  }
+
+  return {
+    available() {
+      return Boolean(root);
+    },
+
+    async isEnabled(accountId) {
+      try {
+        await stat(enabledPath(accountId));
+        return true;
+      } catch (error) {
+        if (error?.code === "ENOENT") return false;
+        throw new ZenshiError("无法读取本账户每日任务状态");
+      }
+    },
+
+    async setEnabled(accountId, enabled) {
+      const path = enabledPath(accountId);
+      if (!enabled) {
+        try {
+          await unlink(path);
+        } catch (error) {
+          if (error?.code !== "ENOENT")
+            throw new ZenshiError("无法关闭本账户每日任务");
+        }
+        return false;
+      }
+      await ensureRoot();
+      try {
+        const file = await open(path, "wx", 0o600);
+        try {
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+      } catch (error) {
+        if (error?.code !== "EEXIST")
+          throw new ZenshiError("无法开启本账户每日任务");
+      }
+      return true;
+    },
+
+    async begin(accountId, day, kind, initial = {}) {
+      await ensureRoot();
+      const path = dayPath(accountId, day, kind);
+      const now = Date.now();
+      const record = {
+        version: 1,
+        day,
+        kind,
+        phase: "preparing",
+        createdAt: now,
+        updatedAt: now,
+        ...initial,
+      };
+      try {
+        const file = await open(path, "wx", 0o600);
+        try {
+          await file.writeFile(`${JSON.stringify(record, null, 2)}\n`);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        return { created: true, state: record };
+      } catch (error) {
+        if (error?.code !== "EEXIST")
+          throw new ZenshiError("无法锁定今日任务，未执行");
+      }
+      const state = await readJSON(path, null);
+      if (!state || typeof state !== "object")
+        throw new ZenshiError("每日任务状态格式无效，已停止自动写入");
+      return { created: false, state };
+    },
+
+    async read(accountId, day, kind) {
+      return readJSON(dayPath(accountId, day, kind), null);
+    },
+
+    async update(accountId, day, kind, patch) {
+      const path = dayPath(accountId, day, kind);
+      const current = await readJSON(path, null);
+      if (!current || typeof current !== "object")
+        throw new ZenshiError("今日任务尚未锁定，未更新状态");
+      const next = {
+        ...current,
+        ...(patch && typeof patch === "object" ? patch : {}),
+        updatedAt: Date.now(),
+      };
+      try {
+        await atomicJSON(path, next);
+      } catch {
+        throw new ZenshiError("无法保存今日任务状态，已停止后续写入");
+      }
+      return next;
+    },
+
+    async release(accountId, day, kind, phases) {
+      const path = dayPath(accountId, day, kind);
+      const current = await readJSON(path, null);
+      if (!current) return false;
+      const allowed = new Set(Array.isArray(phases) ? phases : []);
+      if (!allowed.has(current.phase)) return false;
+      try {
+        await unlink(path);
+        return true;
+      } catch (error) {
+        if (error?.code === "ENOENT") return false;
+        throw new ZenshiError("无法释放今日任务锁");
+      }
+    },
+
+    async lastNews(accountId) {
+      return readJSON(lastNewsPath(accountId), null);
+    },
+
+    async setLastNews(accountId, value) {
+      await ensureRoot();
+      const record = {
+        version: 1,
+        ...(value && typeof value === "object" ? value : {}),
+        updatedAt: Date.now(),
+      };
+      try {
+        await atomicJSON(lastNewsPath(accountId), record);
+      } catch {
+        throw new ZenshiError("无法保存最近 AI 资讯记录");
+      }
+      return record;
+    },
+  };
+}

@@ -1,7 +1,7 @@
 {
   "name": "magpie-zenshi-forum",
-  "version": "0.1.2",
-  "description": "Zenshi provider for Magpie: combined API-key and browser-session login, model discovery, CNY balance, usage, daily check-in and multi-key routing",
+  "version": "0.1.3",
+  "description": "Zenshi provider for Magpie: combined API-key and browser-session login, model discovery, CNY usage, daily check-in, sourced AI news posts with generated images, and free raffle draws",
   "private": true,
   "type": "module",
   "main": "./index.js",
@@ -13,7 +13,7 @@
     "openai-compatible",
     "provider"
   ],
-  "homepage": "https://github.com/SI0NIS/magpie-zenshi-forum#readme",
+  "homepage": "https://github.com/SI0NIS/magpie-zenshi-forum",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/SI0NIS/magpie-zenshi-forum.git"
@@ -31,8 +31,8 @@
     "name": "Zenshi",
     "icon": "https://zenshi.cc.cd/zenshi-forum-logo.png",
     "summary": {
-      "en": "Zenshi OpenAI-compatible provider with combined API-key and browser-session login, model discovery, live CNY balance and usage, daily check-in and multi-key routing.",
-      "zh": "Zenshi 供应商：API Key 与网页会话联合登录、模型发现、人民币余额与用量、每日签到，以及多 API Key 路由。"
+      "en": "Zenshi OpenAI-compatible provider with combined API-key and browser-session login, model discovery, live usage, daily check-in, sourced AI news posts with generated images, and free raffle draws.",
+      "zh": "Zenshi 供应商：API Key 与网页会话联合登录、模型发现、实时用量与每日签到，并可为单个账户每日发布带配图的公开 AI 资讯、自动抽取免费点数宝箱。"
     }
   }
 }

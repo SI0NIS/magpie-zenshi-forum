@@ -16,6 +16,8 @@ import {
   ZenshiError,
 } from "./api.js";
 import { createCheckin } from "./checkin.js";
+import { createDailyActivity } from "./forum-activity.js";
+import { createNewsService } from "./news.js";
 
 const ID = "zenshi-forum";
 const SDK = "@ai-sdk/openai-compatible";
@@ -24,15 +26,20 @@ const CACHE_TTL = 45_000;
 const CACHE_LIMIT = 64;
 
 const ACTIONS = [
-  { id: "week", label: "近 7 天用量" },
-  { id: "month", label: "近 30 天用量" },
+  { id: "usage-summary", label: "近 7 天与 30 天用量" },
   { id: "key-list", label: "已登记 API Key 与累计消耗" },
+  {
+    id: "daily-automation",
+    label: "启用本账户每日 AI 任务",
+    confirm:
+      "开启后，本账户会通过 Magpie 每日签到调度发布一条约 100 字以上的公开 AI 资讯和配图，并开启当日免费点数宝箱机会。不会购买或邀请，也不会让同安装下的其他 Zenshi 账户自动执行。",
+  },
   { id: "console-page", label: "打开 Zenshi API 与用量" },
   { id: "keys-page", label: "打开 Zenshi API Key 管理" },
   { id: "login-page", label: "打开 Zenshi 登录页" },
 ];
 const USAGE_ACTIONS = ACTIONS.filter(({ id }) =>
-  ["week", "month", "key-list", "keys-page"].includes(id),
+  ["usage-summary", "key-list", "daily-automation", "keys-page"].includes(id),
 );
 const RECOVERY_ACTIONS = ACTIONS.filter(({ id }) => id === "login-page");
 const PAGE_ACTIONS = ACTIONS.filter(({ id }) =>
@@ -239,10 +246,22 @@ function keyLine(key) {
 
 // Only the documented gateways are reachable. Fetch and clock injection
 // exists for tests and is never driven by request data.
-export function createProvider({ fetch, attempts, now = Date.now }) {
+export function createProvider({
+  fetch,
+  attempts,
+  activity,
+  news: injectedNews,
+  now = Date.now,
+}) {
   const api = createAPI(fetch);
   const modelCache = createModelCache(api, now);
   const checkin = createCheckin(api, attempts, now);
+  const dailyActivity = createDailyActivity({
+    api,
+    store: activity,
+    news: injectedNews ?? createNewsService({ fetch, now }),
+    now,
+  });
 
   async function finishConsoleLogin(cookie, { signal } = {}) {
     const session = await api.session(cookie, { signal });
@@ -559,6 +578,7 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
         ? account.keys
         : undefined;
     const keys = activeKeys(registeredKeys);
+    const automationOn = await dailyActivity.enabled(auth);
 
     const windows = [];
     if (hasSubscription && subscriptionLeft !== undefined) {
@@ -598,6 +618,26 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
         : "查询失败或未返回 Key",
       aside: true,
     });
+    windows.push({
+      name: "每日 AI 与宝箱",
+      display: automationOn
+        ? "本账户已开启 · 还需打开 Magpie 的 Zenshi 每日签到"
+        : "本账户未开启 · 可从下方动作启用",
+      aside: true,
+    });
+    const actions = USAGE_ACTIONS.map((action) =>
+      action.id === "daily-automation"
+        ? {
+            ...action,
+            label: automationOn
+              ? "关闭本账户每日 AI 任务"
+              : "启用本账户每日 AI 任务",
+            confirm: automationOn
+              ? "关闭后，本账户将不再随 Magpie 每日签到自动发帖或开启点数宝箱。"
+              : action.confirm,
+          }
+        : action,
+    );
 
     return {
       plan: hasSubscription
@@ -610,7 +650,7 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
           ? {}
           : { balance: cny(balance) }),
       windows,
-      actions: USAGE_ACTIONS,
+      actions,
     };
   }
 
@@ -625,6 +665,23 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
     if (auth?.type !== "oauth")
       throw new ZenshiError("此查询需要 Zenshi 网页会话");
     const cookie = cookieOf(auth);
+
+    if (id === "usage-summary") {
+      const [week, month] = await Promise.all([
+        api.usage(cookie, "week", signal),
+        api.usage(cookie, "month", signal),
+      ]);
+      const weekText = usageSummary(week.payload).text || "未返回用量";
+      const monthText = usageSummary(month.payload).text || "未返回用量";
+      return {
+        message: `近 7 天：${weekText}；近 30 天：${monthText}`,
+      };
+    }
+
+    if (id === "daily-automation") {
+      const result = await dailyActivity.toggle(auth);
+      return { message: result.message };
+    }
 
     if (id === "week" || id === "month" || id === "all") {
       const result = await api.usage(cookie, id, signal);
@@ -849,7 +906,37 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
       usage,
       action,
       async checkin(getAuth) {
-        return checkin(await getAuth());
+        const auth = await getAuth();
+        const checked = await checkin(auth);
+        let daily;
+        try {
+          daily = await dailyActivity.run(auth);
+        } catch (error) {
+          daily = {
+            outcome: "failed",
+            retry: true,
+            message: safeError(error, "每日论坛任务执行失败"),
+          };
+        }
+        if (!daily?.message) return checked;
+        const message = [
+          ...`${checked.message ? `${checked.message}；` : ""}${daily.message}`,
+        ]
+          .slice(0, 300)
+          .join("");
+        if (
+          daily.retry === true &&
+          checked.outcome !== "captcha" &&
+          checked.outcome !== "failed"
+        ) {
+          const { until: _until, ...retryable } = checked;
+          return {
+            ...retryable,
+            outcome: "failed",
+            message,
+          };
+        }
+        return { ...checked, message };
       },
     },
   };

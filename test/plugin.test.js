@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -14,6 +14,14 @@ import {
   usageSummary,
 } from "../src/api.js";
 import { createAttemptStore } from "../src/checkin.js";
+import { createActivityStore } from "../src/activity-state.js";
+import {
+  chooseArticle,
+  composePost,
+  createFallbackImage,
+  createNewsService,
+  parseFeed,
+} from "../src/news.js";
 import { createProvider } from "../src/provider.js";
 import { createMock, NOW, RESET, SECRETS } from "../fixtures/zenshi-mock.js";
 
@@ -25,13 +33,116 @@ const account = {
   refresh: session,
 };
 
-function setup() {
+const TEST_NEWS_CONTENT = [
+  "【AI 每日资讯｜12月5日】OpenAI 发布新的智能体开发工具",
+  "OpenAI 公布面向开发者的智能体工作流更新，重点改善长任务执行、工具调用和结果核验，并补充部署与安全说明。相关能力将逐步向 API 用户开放，开发者需要关注模型、权限和费用变化。",
+  "来源：IT之家｜2026-12-05",
+  "据公开 RSS 摘要整理，技术与产品细节请以原文为准。",
+  "原文：https://www.ithome.com/0/000/001.htm",
+].join("\n\n");
+const TEST_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lW0JxQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+function memoryActivity({ enabled = false } = {}) {
+  const enabledAccounts = new Set(enabled ? [account.accountId] : []);
+  const states = new Map();
+  const lastNews = new Map();
+  const key = (accountId, day, kind) => `${accountId}/${day}/${kind}`;
+  return {
+    enabledAccounts,
+    states,
+    lastNews,
+    available: () => true,
+    async isEnabled(accountId) {
+      return enabledAccounts.has(accountId);
+    },
+    async setEnabled(accountId, value) {
+      if (value) enabledAccounts.add(accountId);
+      else enabledAccounts.delete(accountId);
+      return value;
+    },
+    async begin(accountId, day, kind, initial = {}) {
+      const id = key(accountId, day, kind);
+      if (states.has(id)) return { created: false, state: structuredClone(states.get(id)) };
+      const state = {
+        version: 1,
+        day,
+        kind,
+        phase: "preparing",
+        ...structuredClone(initial),
+      };
+      states.set(id, state);
+      return { created: true, state: structuredClone(state) };
+    },
+    async read(accountId, day, kind) {
+      const state = states.get(key(accountId, day, kind));
+      return state ? structuredClone(state) : null;
+    },
+    async update(accountId, day, kind, patch) {
+      const id = key(accountId, day, kind);
+      const state = states.get(id);
+      if (!state) throw new Error("missing activity state");
+      const next = { ...state, ...structuredClone(patch) };
+      for (const [name, value] of Object.entries(next))
+        if (value === undefined) delete next[name];
+      states.set(id, next);
+      return structuredClone(next);
+    },
+    async release(accountId, day, kind, phases) {
+      const id = key(accountId, day, kind);
+      const state = states.get(id);
+      if (!state || !phases.includes(state.phase)) return false;
+      states.delete(id);
+      return true;
+    },
+    async lastNews(accountId) {
+      return lastNews.get(accountId) ?? null;
+    },
+    async setLastNews(accountId, value) {
+      lastNews.set(accountId, structuredClone(value));
+      return structuredClone(value);
+    },
+  };
+}
+
+function fakeNews(content = TEST_NEWS_CONTENT) {
+  const calls = [];
+  return {
+    calls,
+    async latest(options = {}) {
+      calls.push(options);
+      return {
+        article: {
+          source: "IT之家",
+          sourceLabel: "ITHOME",
+          title: "OpenAI 发布新的智能体开发工具",
+          url: "https://www.ithome.com/0/000/001.htm",
+          publishedAt: NOW - 20 * 60_000,
+        },
+        content,
+        image: {
+          bytes: TEST_PNG,
+          contentType: "image/png",
+          filename: "ai-daily-card.png",
+          source: "generated-card",
+        },
+      };
+    },
+  };
+}
+
+function setup({ activityOn = false, news = fakeNews() } = {}) {
   const { state, fetch } = createMock();
   const seen = new Set();
   let time = NOW;
+  const activity = memoryActivity({ enabled: activityOn });
   const options = {
     fetch,
     now: () => time,
+    activity,
+    news,
     attempts: {
       async reserve(accountId, reset) {
         const id = `${accountId}/${reset}`;
@@ -44,6 +155,9 @@ function setup() {
   return {
     state,
     options,
+    activity,
+    enabledAccounts: activity.enabledAccounts,
+    news,
     plugin: createProvider(options),
     advance(ms) {
       time += ms;
@@ -284,6 +398,10 @@ test("combined API Key and browser-session login links one account for inference
   assert.equal(usage.user, "Zenshi-5");
   assert.match(usage.balance, /21\.50/);
   assert.equal(usage.actions.length, 4);
+  assert.deepEqual(
+    usage.actions.map(({ id }) => id),
+    ["usage-summary", "key-list", "daily-automation", "keys-page"],
+  );
   const checked = await plugin.auth.checkin(linkedAuth);
   assert.equal(checked.outcome, "claimed");
   assert.equal(checked.credit, 0.41);
@@ -307,10 +425,11 @@ test("usage card combines subscription, today totals, request count and masked K
     usage.windows[3].display,
     /1 把可用 \/ 4 把已登记.*完整 Key 只在创建时显示/,
   );
+  assert.match(usage.windows[4].display, /本账户未开启/);
   assert.equal(usage.actions.length, 4);
   assert.deepEqual(
     usage.actions.map(({ id }) => id),
-    ["week", "month", "key-list", "keys-page"],
+    ["usage-summary", "key-list", "daily-automation", "keys-page"],
   );
 });
 
@@ -352,6 +471,9 @@ test("API-Key-only accounts show account limitations and cannot check in", async
 test("card actions report usage and Key consumption without exposing full keys", async () => {
   const { plugin, state } = setup();
   const run = (id) => plugin.auth.action(() => account, null, { id });
+  const summaries = await run("usage-summary");
+  assert.match(summaries.message, /近 7 天.*9 次/);
+  assert.match(summaries.message, /近 30 天.*9 次/);
   assert.match((await run("week")).message, /^近 7 天.*9 次/);
   assert.match((await run("month")).message, /^近 30 天.*9 次/);
   const keys = await run("key-list");
@@ -369,7 +491,7 @@ test("card actions report usage and Key consumption without exposing full keys",
   });
   assert.equal(
     state.requests.filter(({ path }) => path.includes("platform/usage")).length,
-    2,
+    4,
   );
 });
 
@@ -710,6 +832,303 @@ test("lost check-in reply is read back once and never repeated", async () => {
   assert.equal((await plugin.auth.checkin(() => account)).outcome, "claimed");
   assert.equal((await plugin.auth.checkin(() => account)).outcome, "done");
   assert.equal(state.claims, 1);
+});
+
+test("news parsing keeps dated AI items and rejects stale or unrelated high-weight rows", () => {
+  const feed = {
+    id: "test",
+    name: "测试源",
+    label: "TEST",
+    url: "https://news.example.test/rss.xml",
+    weight: 2,
+    language: "zh",
+  };
+  const xml = `<?xml version="1.0"?><rss><channel>
+    <item>
+      <title>OpenAI 发布新的大模型工具 &amp; 开发者更新</title>
+      <link>https://news.example.test/ai</link>
+      <description><![CDATA[<p>新的智能体能力将改善长任务执行。</p>]]></description>
+      <pubDate>Sat, 05 Dec 2026 00:10:00 +0800</pubDate>
+    </item>
+    <item>
+      <title>没有日期的旧闻</title>
+      <link>https://news.example.test/undated</link>
+      <description>AI 内容</description>
+    </item>
+  </channel></rss>`;
+  const parsed = parseFeed(xml, feed, NOW);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].title, "OpenAI 发布新的大模型工具 & 开发者更新");
+  assert.equal(parsed[0].publishedAt, Date.parse("2026-12-05T00:10:00+08:00"));
+
+  const unrelated = {
+    title: "电视新品发布会",
+    summary: "电视、音频和普通消费电子设备",
+    url: "https://news.example.test/tv",
+    publishedAt: NOW - 60_000,
+    feedWeight: 100,
+  };
+  const stale = {
+    title: "OpenAI 上周发布模型",
+    summary: "人工智能内容",
+    url: "https://news.example.test/stale",
+    publishedAt: NOW - 96 * 3_600_000,
+    feedWeight: 100,
+  };
+  const current = {
+    title: "DeepSeek 发布新的语言模型",
+    summary: "该模型面向智能体开发。",
+    url: "https://news.example.test/current",
+    publishedAt: NOW - 3_600_000,
+    feedWeight: 1,
+  };
+  assert.equal(
+    chooseArticle([unrelated, stale, current], NOW).url,
+    current.url,
+  );
+});
+
+test("composed AI news has at least 100 Han characters and keeps source, date and link", () => {
+  const content = composePost({
+    title: "OpenAI 发布新的智能体开发工具",
+    summary:
+      "<p>OpenAI 公布面向开发者的智能体工作流更新，重点改善长任务执行、工具调用和结果核验，并补充部署与安全说明。</p><script>alert(1)</script><p>相关能力将逐步向 API 用户开放，开发者需要关注模型、权限和费用变化。</p>",
+    source: "IT之家",
+    url: "https://www.ithome.com/0/000/001.htm",
+    publishedAt: Date.parse("2026-12-05T00:10:00+08:00"),
+  });
+  assert.ok([...content].length >= 100);
+  assert.match(content, /OpenAI 发布新的智能体开发工具/);
+  assert.match(content, /IT之家｜2026-12-05/);
+  assert.match(content, /https:\/\/www\.ithome\.com\/0\/000\/001\.htm/);
+  assert.equal(/<script|alert\(1\)/u.test(content), false);
+  assert.ok((content.match(/[\p{Script=Han}]/gu) ?? []).length >= 100);
+});
+
+test("an English-only source still gets a Chinese contextual paragraph", () => {
+  const content = composePost({
+    title: "New agent workflow released for API developers",
+    summary:
+      "The update improves long-running tool use, verification, deployment controls and safety documentation.",
+    source: "OpenAI News",
+    url: "https://openai.com/index/agent-workflow",
+    publishedAt: Date.parse("2026-12-05T00:10:00+08:00"),
+  });
+  assert.ok((content.match(/[\p{Script=Han}]/gu) ?? []).length >= 100);
+  assert.match(content, /不构成投资、采购或合规建议/);
+});
+
+test("generated news card is a full-size PNG and the mock RSS service stays offline", async () => {
+  const image = createFallbackImage(NOW, { sourceCode: "ITHOME" });
+  assert.equal(image.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  assert.equal(image.readUInt32BE(16), 1200);
+  assert.equal(image.readUInt32BE(20), 630);
+  assert.equal(image[24], 8);
+  assert.equal(image[25], 6);
+
+  const { state, fetch } = createMock();
+  const news = createNewsService({ fetch, now: () => NOW });
+  const latest = await news.latest();
+  assert.equal(latest.article.source, "IT之家");
+  assert.match(latest.content, /OpenAI 发布新的智能体开发工具/);
+  assert.equal(latest.image.contentType, "image/png");
+  assert.equal(
+    latest.image.bytes.subarray(0, 8).toString("hex"),
+    "89504e470d0a1a0a",
+  );
+  assert.equal(
+    state.requests.every(({ origin }) => origin === "https://www.ithome.com"),
+    true,
+  );
+});
+
+test("daily activity state is account-specific, atomic and stores no session secret", async (t) => {
+  const parent = resolve(process.env.ZENSHI_TEST_TMP ?? tmpdir());
+  const directory = await mkdtemp(join(parent, "zenshi-activity-test-"));
+  t.after(async () => {
+    if (
+      dirname(resolve(directory)) === parent &&
+      basename(directory).startsWith("zenshi-activity-test-")
+    )
+      await rm(directory, { recursive: true });
+  });
+  const store = createActivityStore(directory);
+  assert.equal(await store.isEnabled(account.accountId), false);
+  await store.setEnabled(account.accountId, true);
+  assert.equal(await store.isEnabled(account.accountId), true);
+  const begun = await store.begin(account.accountId, "2026-12-05", "post", {
+    phase: "preparing",
+  });
+  assert.equal(begun.created, true);
+  await store.update(account.accountId, "2026-12-05", "post", {
+    phase: "complete",
+    postId: "post_1",
+  });
+  assert.equal(
+    (await store.read(account.accountId, "2026-12-05", "post")).phase,
+    "complete",
+  );
+  await store.setLastNews(account.accountId, {
+    url: "https://www.ithome.com/0/000/001.htm",
+  });
+  assert.match(
+    (await store.lastNews(account.accountId)).url,
+    /ithome\.com/u,
+  );
+  const root = join(directory, "zenshi-forum", "daily-activity");
+  const files = await readdir(root);
+  assert.ok(files.every((name) => !name.includes(account.accountId)));
+  const persisted = (
+    await Promise.all(files.map((name) => readFile(join(root, name), "utf8")))
+  ).join("\n");
+  assert.equal(persisted.includes(SECRETS.rotated), false);
+});
+
+test("daily forum automation is opt-in per session account", async () => {
+  const { plugin, state, news } = setup();
+  const checked = await plugin.auth.checkin(() => account);
+  assert.equal(checked.outcome, "claimed");
+  assert.equal(state.posts.length, 0);
+  assert.equal(state.media.length, 0);
+  assert.equal(state.raffleDraws.length, 0);
+  assert.equal(news.calls.length, 0);
+  assert.equal(
+    state.requests.filter(({ path }) => path === "/api/forum/raffle").length,
+    0,
+  );
+
+  const action = await plugin.auth.action(() => account, null, {
+    id: "daily-automation",
+  });
+  assert.match(action.message, /已为本账户开启/);
+  assert.equal(state.requests.filter(({ path }) => path.startsWith("/api/forum")).length, 4);
+});
+
+test("enabled account posts one sourced AI card and draws every daily free chance", async () => {
+  const { plugin, state, news, activity, enabledAccounts } = setup({
+    activityOn: true,
+  });
+  const checked = await plugin.auth.checkin(() => account);
+  assert.equal(checked.outcome, "claimed");
+  assert.match(checked.message, /签到|每日/);
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.media.length, 1);
+  assert.equal(state.raffleDraws.length, 3);
+  assert.equal(enabledAccounts.has(account.accountId), true);
+  assert.equal(news.calls.length, 1);
+  assert.deepEqual(news.calls[0].excludeUrls, []);
+
+  const posted = state.posts[0];
+  assert.equal(posted.board, "feed");
+  assert.equal(posted.mediaIds.length, 1);
+  assert.ok([...posted.content].length >= 100);
+  assert.match(posted.content, /来源：IT之家/);
+  assert.match(posted.content, /https:\/\/www\.ithome\.com/);
+  const mediaRequest = state.requests.find(
+    ({ path }) => path === "/api/forum/media",
+  );
+  assert.equal(mediaRequest.headers.has("content-type"), false);
+  assert.equal(mediaRequest.body instanceof FormData, true);
+  assert.equal(
+    state.requests.some(
+      ({ path, headers }) =>
+        path === "/api/forum/posts" &&
+        headers.get("content-type") === "application/json",
+    ),
+    true,
+  );
+  assert.equal(
+    (await activity.lastNews(account.accountId)).url,
+    "https://www.ithome.com/0/000/001.htm",
+  );
+
+  const second = await plugin.auth.checkin(() => account);
+  assert.equal(second.outcome, "done");
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.media.length, 1);
+  assert.equal(state.raffleDraws.length, 3);
+});
+
+test("concurrent daily runs coalesce to one post and one set of free draws", async () => {
+  const { plugin, state } = setup({ activityOn: true });
+  const results = await Promise.all([
+    plugin.auth.checkin(() => account),
+    plugin.auth.checkin(() => account),
+  ]);
+  assert.deepEqual(
+    results.map(({ outcome }) => outcome),
+    ["claimed", "claimed"],
+  );
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.media.length, 1);
+  assert.equal(state.raffleDraws.length, 3);
+});
+
+test("the next Beijing day excludes the previous post and uses a new daily journal", async () => {
+  const { plugin, state, news, activity, advance } = setup({ activityOn: true });
+  await plugin.auth.checkin(() => account);
+  assert.equal(state.posts.length, 1);
+  assert.equal(news.calls.length, 1);
+
+  advance(24 * 3_600_000);
+  state.claimed = false;
+  state.dailyFirstPost = false;
+  state.longImagePost = false;
+  state.drawsUsed = 0;
+  state.raffleDraws.length = 0;
+  await plugin.auth.checkin(() => account);
+
+  assert.equal(state.posts.length, 2);
+  assert.deepEqual(news.calls[1].excludeUrls, [
+    "https://www.ithome.com/0/000/001.htm",
+  ]);
+  assert.equal(activity.states.has("Zenshi-5/2026-12-06/draw"), true);
+});
+
+test("a post committed before its reply was lost is reconciled without reposting", async () => {
+  const { plugin, state } = setup({ activityOn: true });
+  state.postError = "after-commit";
+  const first = await plugin.auth.checkin(() => account);
+  assert.equal(first.outcome, "claimed");
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.raffleDraws.length, 3);
+  await plugin.auth.checkin(() => account);
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.media.length, 1);
+});
+
+test("a chest request lost after commit is read back before remaining chances continue", async () => {
+  const { plugin, state } = setup({ activityOn: true });
+  state.drawError = "after-commit";
+  const first = await plugin.auth.checkin(() => account);
+  assert.equal(first.outcome, "failed");
+  assert.equal(Object.hasOwn(first, "until"), false);
+  assert.equal(state.raffleDraws.length, 1);
+
+  state.drawError = "";
+  const second = await plugin.auth.checkin(() => account);
+  assert.match(second.message, /宝箱/);
+  assert.equal(state.raffleDraws.length, 3);
+  assert.equal(state.posts.length, 1);
+});
+
+test("a pending post is never duplicated and later-approved chances are still drawn", async () => {
+  const { plugin, state } = setup({ activityOn: true });
+  state.postStatus = "PENDING";
+  const first = await plugin.auth.checkin(() => account);
+  assert.equal(first.outcome, "failed");
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.raffleDraws.length, 1);
+
+  await plugin.auth.checkin(() => account);
+  assert.equal(state.posts.length, 1);
+
+  state.posts[0].status = "APPROVED";
+  state.dailyFirstPost = true;
+  state.longImagePost = true;
+  await plugin.auth.checkin(() => account);
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.raffleDraws.length, 3);
 });
 
 test("an unknown check-in result is held across plugin restarts until Beijing midnight", async (t) => {
