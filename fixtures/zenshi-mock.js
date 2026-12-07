@@ -4,6 +4,7 @@ export const ORIGIN = "https://zenshi.cc.cd";
 export const SECRETS = {
   seed: "mock_zenshi_session_seed_0123456789",
   rotated: "mock_zenshi_session_rotated_0123456789",
+  renewed: "mock_zenshi_session_renewed_0123456789",
   primary: "sk-mock-zenshi-key-primary-0001",
   backup: "sk-mock-zenshi-key-backup-0002",
   other: "sk-mock-zenshi-key-other-0003",

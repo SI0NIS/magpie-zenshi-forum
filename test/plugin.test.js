@@ -67,7 +67,7 @@ async function send(
   return loader.fetch(url, { method, body, headers });
 }
 
-test("production entry exposes the Zenshi OpenAI-compatible provider and three hidden login methods", async () => {
+test("production entry exposes the Zenshi OpenAI-compatible provider and four hidden login methods", async () => {
   const plugin = await ZenshiForumPlugin({});
   const config = {};
   await plugin.config(config);
@@ -79,7 +79,7 @@ test("production entry exposes the Zenshi OpenAI-compatible provider and three h
   );
   assert.deepEqual(
     plugin.auth.methods.map((method) => method.prompts.at(-1).type),
-    ["password", "password", "password"],
+    ["password", "password", "password", "password"],
   );
   assert.equal(typeof plugin.auth.import, "function");
   assert.match(plugin.auth.importFrom, /cookie/i);
@@ -227,6 +227,72 @@ test("API Key login verifies /v1/models and keeps account and inference credenti
   });
   assert.equal(invalid.type, "failed");
   assert.equal(invalid.error.includes(SECRETS.other), false);
+});
+
+test("combined API Key and browser-session login links one account for inference and check-in", async () => {
+  const { plugin, state } = setup();
+  const result = await plugin.auth.methods[3].authorize({
+    gateway: "primary",
+    apiKey: SECRETS.primary,
+    browserCookie: `theme=discard; ${session}; analytics=discard`,
+  });
+
+  assert.deepEqual(result, {
+    type: "success",
+    refresh: session,
+    access: session,
+    expires: NOW + 6 * 3_600_000,
+    accountId: "Zenshi-5",
+    key: SECRETS.primary,
+    metadata: {
+      gateway: "primary",
+    },
+  });
+  assert.deepEqual(
+    state.requests.map(({ path, method, bearer }) => [path, method, bearer]),
+    [
+      ["/api/auth/session", "GET", undefined],
+      ["/api/forum/platform/account", "GET", undefined],
+      ["/v1/models", "GET", SECRETS.primary],
+    ],
+  );
+  assert.ok(
+    state.requests
+      .slice(0, 2)
+      .every((request) => request.headers.get("cookie") === session),
+  );
+
+  const mismatched = await plugin.auth.methods[3].authorize({
+    gateway: "primary",
+    apiKey: SECRETS.backup,
+    browserCookie: session,
+  });
+  assert.equal(mismatched.type, "failed");
+  assert.match(mismatched.error, /同一 Zenshi 账户/);
+  assert.equal(
+    state.requests.filter(({ path }) => path === "/v1/models").length,
+    1,
+  );
+
+  const linkedAuth = () => ({ ...result, type: "oauth" });
+  assert.deepEqual(
+    Object.keys(await plugin.provider.models({}, { auth: linkedAuth() })).sort(),
+    ["primary-model", "shared-model"],
+  );
+  assert.equal((await send(plugin, { auth: linkedAuth })).status, 200);
+  const usage = await plugin.auth.usage(linkedAuth);
+  assert.equal(usage.user, "Zenshi-5");
+  assert.match(usage.balance, /21\.50/);
+  assert.equal(usage.actions.length, 4);
+  const checked = await plugin.auth.checkin(linkedAuth);
+  assert.equal(checked.outcome, "claimed");
+  assert.equal(checked.credit, 0.41);
+  assert.equal(state.claims, 1);
+  assert.ok(
+    state.requests
+      .filter(({ path }) => path === "/api/forum/daily-checkin")
+      .every((request) => request.headers.get("cookie") === session),
+  );
 });
 
 test("usage card combines subscription, today totals, request count and masked Key inventory", async () => {

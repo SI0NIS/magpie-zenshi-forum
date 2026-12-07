@@ -1,7 +1,7 @@
 {
   "name": "magpie-zenshi-forum",
-  "version": "0.1.1",
-  "description": "Zenshi provider for Magpie: browser-session login, CNY balance, usage, daily check-in and multi-key routing",
+  "version": "0.1.2",
+  "description": "Zenshi provider for Magpie: combined API-key and browser-session login, model discovery, CNY balance, usage, daily check-in and multi-key routing",
   "private": true,
   "type": "module",
   "main": "./index.js",
@@ -31,8 +31,8 @@
     "name": "Zenshi",
     "icon": "https://zenshi.cc.cd/zenshi-forum-logo.png",
     "summary": {
-      "en": "Zenshi OpenAI-compatible provider with browser-session login, live CNY balance and usage, daily check-in and multi-key routing.",
-      "zh": "Zenshi 供应商：网页会话登录、人民币余额与用量、每日签到，以及多 API Key 路由。"
+      "en": "Zenshi OpenAI-compatible provider with combined API-key and browser-session login, model discovery, live CNY balance and usage, daily check-in and multi-key routing.",
+      "zh": "Zenshi 供应商：API Key 与网页会话联合登录、模型发现、人民币余额与用量、每日签到，以及多 API Key 路由。"
     }
   }
 }

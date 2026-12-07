@@ -89,6 +89,55 @@ function cookieOf(auth) {
   return auth?.refresh ?? auth?.access;
 }
 
+function apiKeyOf(auth) {
+  return secret(auth?.key);
+}
+
+function maskedKeyScore(masked, key) {
+  if (typeof masked !== "string" || typeof key !== "string" || !key) return 0;
+  const visible = [...masked];
+  let prefix = 0;
+  while (
+    prefix < visible.length &&
+    visible[prefix] !== "*" &&
+    visible[prefix] !== "•" &&
+    visible[prefix] !== "…" &&
+    visible[prefix] === key[prefix]
+  )
+    prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < visible.length - suffix - 1 &&
+    visible[visible.length - 1 - suffix] !== "*" &&
+    visible[visible.length - 1 - suffix] !== "•" &&
+    visible[visible.length - 1 - suffix] !== "…" &&
+    visible[visible.length - 1 - suffix] === key[key.length - 1 - suffix]
+  )
+    suffix += 1;
+  return { prefix, suffix, score: prefix + suffix };
+}
+
+function keyBelongsToAccount(key, account) {
+  const tokens = Array.isArray(account?.tokens)
+    ? account.tokens
+    : Array.isArray(account?.keys)
+      ? account.keys
+      : [];
+  const ranked = tokens
+    .map((token) => ({
+      token,
+      ...maskedKeyScore(token?.maskedKey, key),
+    }))
+    .sort((left, right) => right.score - left.score);
+  const best = ranked[0];
+  const second = ranked[1];
+  return (
+    best?.score >= 8 &&
+    (!second || best.score > second.score) &&
+    best.token?.status === "active"
+  );
+}
+
 async function readChatRequest(input, init) {
   const url = new URL(input instanceof Request ? input.url : input);
   if (
@@ -259,6 +308,49 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
     }
   }
 
+  async function keyAndSessionLogin(input, { signal } = {}) {
+    try {
+      const key = secret(input?.apiKey);
+      if (!key) throw new ZenshiError("缺少有效的 Zenshi API Key");
+      const cookie = browserCookie(input?.browserCookie);
+      if (!cookie) throw new ZenshiError("缺少有效的 Zenshi 网页会话 Cookie");
+      const session = await api.session(cookie, { signal });
+      const accountResult = await api.account(session.cookie, signal);
+      const account = accountResult.payload?.account;
+      if (!account) {
+        throw new ZenshiError(
+          "尚未确认 Zenshi 平台账户绑定；请先在 API Key 工作台连接账户",
+        );
+      }
+      if (!keyBelongsToAccount(key, account)) {
+        throw new ZenshiError(
+          "API Key 与网页会话不是同一 Zenshi 账户，或该 Key 已不可用；未保存联合登录",
+        );
+      }
+      const gateway = input?.gateway;
+      const snapshot = await modelCache.get(key, { gateway, signal });
+      if (!snapshot.models.size) {
+        throw new ZenshiError(
+          "这把 Zenshi API Key 在所选入口未列出任何模型；未保存联合登录",
+        );
+      }
+      return {
+        type: "success",
+        // Magpie keeps a result with refresh as OAuth and preserves both the
+        // key and metadata. One account then carries inference, balance,
+        // usage, renewal and daily check-in together.
+        refresh: session.cookie,
+        access: session.cookie,
+        expires: now() + 6 * 3600_000,
+        accountId: accountRef(session.user),
+        key,
+        ...(gateway === undefined ? {} : { metadata: { gateway } }),
+      };
+    } catch (error) {
+      return signInFailed(error);
+    }
+  }
+
   async function importSessions(texts, { signal } = {}) {
     const files = (Array.isArray(texts) ? texts : []).filter(
       (text) => typeof text === "string" && text.trim(),
@@ -306,17 +398,18 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
     if (!auth) {
       return errorResponse(401, "尚未登录 Zenshi", "zenshi_not_signed_in");
     }
-    if (auth.type !== "api" || !secret(auth.key)) {
+    const key = apiKeyOf(auth);
+    if (!key) {
       return errorResponse(
         401,
-        "模型调用需要单独导入 Zenshi API Key；网页会话仅用于余额、用量和签到",
+        "此 Zenshi 账户未保存 API Key；请使用“API Key + 网页会话”重新登录",
         "zenshi_api_key_required",
       );
     }
     const gateway = auth.metadata?.gateway;
     let listed;
     try {
-      listed = await modelCache.get(auth.key, {
+      listed = await modelCache.get(key, {
         gateway,
         signal: request.signal,
       });
@@ -346,7 +439,7 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
         headers: {
           Accept: "text/event-stream, application/json",
           "Content-Type": "application/json",
-          Authorization: `Bearer ${auth.key}`,
+          Authorization: `Bearer ${key}`,
         },
         body: request.body,
         signal: request.signal,
@@ -376,7 +469,7 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
 
     void upstream.body?.cancel().catch(() => {});
     if (upstream.status === 401) {
-      modelCache.reject(auth.key, gateway);
+      modelCache.reject(key, gateway);
       return errorResponse(
         401,
         "Zenshi 拒绝了所选 API Key；本次请求未重发",
@@ -573,8 +666,9 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
     provider: {
       id: ID,
       async models(provider, { auth, signal } = {}) {
-        if (!auth || auth.type !== "api" || !secret(auth.key)) return {};
-        const snapshot = await modelCache.get(auth.key, {
+        const key = apiKeyOf(auth);
+        if (!key) return {};
+        const snapshot = await modelCache.get(key, {
           gateway: auth.metadata?.gateway,
           signal,
         });
@@ -682,6 +776,55 @@ export function createProvider({ fetch, attempts, now = Date.now }) {
             },
           ],
           authorize: keyLogin,
+        },
+        {
+          type: "api",
+          label: "Zenshi API Key and browser session",
+          labels: { zh: "API Key + 网页会话（推荐）" },
+          placeholder: "一把 Key 同时用于推理、余额、用量和自动签到",
+          prompts: [
+            {
+              type: "password",
+              key: "browserCookie",
+              message: SESSION_HELP_EN,
+              messages: { zh: SESSION_HELP },
+              placeholder: "粘贴同一个 Zenshi 账户的 Cookie 或 zenshi_session 值",
+              validate(value) {
+                if (!browserCookie(value))
+                  return "未找到有效的 zenshi_session；请复制完整 Cookie、单个值或 Cookie 导出 JSON";
+                return null;
+              },
+            },
+            {
+              type: "select",
+              key: "gateway",
+              message: "Zenshi API gateway for this key",
+              messages: { zh: "为这把 API Key 选择 Zenshi 接入入口" },
+              options: [
+                {
+                  value: PRIMARY_GATEWAY,
+                  label: "Primary · zenshi.cc.cd",
+                  labels: { zh: "主站 · zenshi.cc.cd" },
+                },
+                {
+                  value: MOBILE_GATEWAY,
+                  label:
+                    "Official China Mobile fallback · zenshi-h8pm.go.altare.global",
+                  labels: {
+                    zh: "官方中国移动备用入口 · zenshi-h8pm.go.altare.global",
+                  },
+                },
+              ],
+            },
+            {
+              type: "password",
+              key: "apiKey",
+              message: "Paste the account's Zenshi API Key (hidden)",
+              messages: { zh: "粘贴同一 Zenshi 账户的 API Key（隐藏输入）" },
+              placeholder: "sk-…",
+            },
+          ],
+          authorize: keyAndSessionLogin,
         },
       ],
       import: importSessions,

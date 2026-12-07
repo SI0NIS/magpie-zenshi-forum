@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -91,7 +91,7 @@ try {
   assert.equal(before.importable, true);
   assert.deepEqual(
     before.methods.map(({ keyAsked }) => keyAsked),
-    [true, true, true],
+    [true, true, true, true],
   );
   const { prompt } = await rpc("prompt", {
     provider,
@@ -110,6 +110,13 @@ try {
     gatewayPrompt.options.map(({ value }) => value),
     ["primary", "china-mobile"],
   );
+  const { prompt: combinedPrompt } = await rpc("prompt", {
+    provider,
+    method: 3,
+    inputs: {},
+  });
+  assert.equal(combinedPrompt.type, "password");
+  assert.match(combinedPrompt.placeholder, /Cookie/u);
 
   const login = await rpc("apiKey", {
     provider,
@@ -161,6 +168,32 @@ try {
     apiAccounts.push(extra.account);
   }
 
+  const combined = await rpc("apiKey", {
+    provider,
+    method: 3,
+    inputs: {
+      browserCookie: `theme=discard; ${session}; analytics=discard`,
+      gateway: "primary",
+      apiKey: SECRETS.primary,
+    },
+    account: "new",
+  });
+  assert.equal(combined.ok, true, combined.error);
+  const combinedAccount = combined.account;
+  assert.equal(
+    combinedAccount,
+    oauthAccount,
+    "the same Zenshi account ID must reuse the existing browser-session account",
+  );
+  const combinedStored = JSON.parse(await readFile(authPath, "utf8"));
+  assert.equal(combinedStored[combinedAccount].type, "oauth");
+  assert.equal(combinedStored[combinedAccount].refresh, session);
+  assert.equal(combinedStored[combinedAccount].access, session);
+  assert.equal(combinedStored[combinedAccount].key, SECRETS.primary);
+  assert.deepEqual(combinedStored[combinedAccount].metadata, {
+    gateway: "primary",
+  });
+
   const [listed] = await rpc("providers", {});
   assert.deepEqual(listed.models.map(({ id }) => id).sort(), [
     "backup-model",
@@ -174,10 +207,15 @@ try {
     listed.accounts.find(({ key }) => key === apiAccounts[1]).models.sort(),
     ["backup-model", "shared-model"],
   );
+  assert.deepEqual(
+    listed.accounts.find(({ key }) => key === combinedAccount).models.sort(),
+    ["primary-model", "shared-model"],
+  );
 
   for (const [account, model] of [
     [apiAccounts[0], "shared-model"],
     [apiAccounts[1], "backup-model"],
+    [combinedAccount, "shared-model"],
   ]) {
     const streamed = await rpc("fetch", {
       provider,
@@ -200,9 +238,16 @@ try {
     assert.match(streamed.body, /\[DONE\]/);
   }
 
+  const combinedUsage = await rpc("usage", {
+    provider,
+    account: combinedAccount,
+  });
+  assert.match(combinedUsage.balance, /21\.50/);
+  assert.equal(combinedUsage.actions.length, 4);
+
   const checked = await rpc("checkin", {
     provider,
-    account: oauthAccount,
+    account: combinedAccount,
   });
   assert.equal(checked.outcome, "claimed", checked.message);
   assert.equal(checked.credit, 0.41);
@@ -210,16 +255,36 @@ try {
     (
       await rpc("checkin", {
         provider,
-        account: oauthAccount,
+        account: combinedAccount,
       })
     ).outcome,
     "done",
   );
 
+  const beforeRefresh = JSON.parse(await readFile(authPath, "utf8"));
+  beforeRefresh[combinedAccount].expires = Date.now() - 1;
+  await writeFile(authPath, JSON.stringify(beforeRefresh));
+  const refreshed = await rpc("keepSignedIn", {
+    provider,
+    account: combinedAccount,
+  });
+  assert.equal(refreshed.renewed, true, JSON.stringify(refreshed));
   const stored = JSON.parse(await readFile(authPath, "utf8"));
   const rows = Object.values(stored);
   assert.equal(rows.filter(({ type }) => type === "oauth").length, 1);
   assert.equal(rows.filter(({ type }) => type === "api").length, 2);
+  assert.equal(
+    stored[combinedAccount].refresh,
+    `zenshi_session=${SECRETS.renewed}`,
+  );
+  assert.equal(
+    stored[combinedAccount].access,
+    `zenshi_session=${SECRETS.renewed}`,
+  );
+  assert.equal(stored[combinedAccount].key, SECRETS.primary);
+  assert.deepEqual(stored[combinedAccount].metadata, {
+    gateway: "primary",
+  });
   assert.deepEqual(stored[apiAccounts[1]].metadata, {
     gateway: "china-mobile",
   });
