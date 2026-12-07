@@ -929,13 +929,17 @@ test("composed AI news has at least 100 Han characters without attribution metad
   const content = composePost({
     title: "OpenAI 发布新的智能体开发工具",
     summary:
-      "<p>OpenAI 公布面向开发者的智能体工作流更新，重点改善长任务执行、工具调用和结果核验，并补充部署与安全说明。</p><script>alert(1)</script><p>相关能力将逐步向 API 用户开放，开发者需要关注模型、权限和费用变化。</p>",
+      "<p>IT之家 12 月 7 日消息，Arena（ arena.ai ）平台最新一期大模型周榜显示，Gemini 4 Carbon High 登顶。</p><script>alert(1)</script><p>据36氪报道，相关能力将逐步向 API 用户开放，开发者需要关注模型、权限和费用变化。来源：IT之家 原文：https://www.ithome.com/0/000/001.htm 阅读原文</p>",
     source: "IT之家",
     url: "https://www.ithome.com/0/000/001.htm",
     publishedAt: Date.parse("2026-12-05T00:10:00+08:00"),
   });
   assert.ok([...content].length >= 100);
   assert.match(content, /OpenAI 发布新的智能体开发工具/);
+  assert.match(content, /Arena（ arena\.ai ）平台/);
+  assert.equal(content.includes("IT之家"), false);
+  assert.equal(content.includes("36氪"), false);
+  assert.equal(content.includes("消息，"), false);
   assert.equal(content.includes("来源："), false);
   assert.equal(content.includes("原文："), false);
   assert.equal(content.includes("RSS"), false);
@@ -959,12 +963,18 @@ test("an English-only source still gets a Chinese contextual paragraph", () => {
 });
 
 test("generated news card is a full-size PNG and the mock RSS service stays offline", async () => {
-  const image = createFallbackImage(NOW, { sourceCode: "ITHOME" });
+  const image = createFallbackImage(NOW, {
+    seedText: "https://www.ithome.com/0/000/001.htm",
+  });
+  const alternateImage = createFallbackImage(NOW, {
+    seedText: "https://www.ithome.com/0/000/002.htm",
+  });
   assert.equal(image.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
   assert.equal(image.readUInt32BE(16), 1200);
   assert.equal(image.readUInt32BE(20), 630);
   assert.equal(image[24], 8);
   assert.equal(image[25], 6);
+  assert.notDeepEqual(image, alternateImage);
 
   const { state, fetch } = createMock();
   const news = createNewsService({ fetch, now: () => NOW });

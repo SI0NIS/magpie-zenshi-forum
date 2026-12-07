@@ -5,7 +5,7 @@ import { TZ, ZenshiError } from "./api.js";
 const MAX_FEED_BYTES = 3 * 1024 * 1024;
 const FEED_TIMEOUT = 15_000;
 const MAX_ARTICLE_AGE = 72 * 3600_000;
-const USER_AGENT = "magpie-zenshi-forum/0.1.5";
+const USER_AGENT = "magpie-zenshi-forum/0.1.6";
 
 export const NEWS_FEEDS = [
   {
@@ -136,6 +136,102 @@ export function cleanText(value) {
     .replace(/\n{3,}/gu, "\n\n")
     .trim();
   return decodeEntities(text);
+}
+
+const ATTRIBUTION_SOURCE_NAMES = [
+  "IT之家",
+  "36氪",
+  "新浪科技",
+  "网易科技",
+  "腾讯科技",
+  "凤凰网科技",
+  "澎湃新闻",
+  "界面新闻",
+  "财联社",
+  "每日经济新闻",
+  "金融界",
+  "极客公园",
+  "品玩",
+  "爱范儿",
+  "快科技",
+  "cnBeta",
+  "雷锋网",
+  "机器之心",
+  "量子位",
+];
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function attributionAlternatives(source) {
+  const names = new Set(
+    [
+      source,
+      ...NEWS_FEEDS.flatMap((feed) => [feed.name, feed.label]),
+      ...ATTRIBUTION_SOURCE_NAMES,
+    ]
+      .map((name) => cleanText(name))
+      .filter(Boolean),
+  );
+  return [...names]
+    .sort((left, right) => right.length - left.length)
+    .map(escapeRegExp)
+    .join("|");
+}
+
+function stripLeadingAttribution(value, source) {
+  const alternatives = attributionAlternatives(source);
+  if (!alternatives) return value;
+  return value.replace(
+    new RegExp(
+      `^\\s*(?:据\\s*)?(?:${alternatives})\\s*(?:(?:\\d{1,2}\\s*月\\s*\\d{1,2}\\s*日|\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2})\\s*)?(?:消息|讯|报道|称|表示)?\\s*[，,：:]\\s*`,
+      "iu",
+    ),
+    "",
+  );
+}
+
+export function sanitizeNewsText(value, { source = "" } = {}) {
+  let text = stripLeadingAttribution(cleanText(value), source);
+  const alternatives = attributionAlternatives(source);
+  if (alternatives) {
+    text = text
+      .replace(
+        new RegExp(
+          `(?:据|来自)\\s*(?:${alternatives})(?:\\s*(?:报道|消息|讯|称|表示|获悉))?\\s*[，,：:]?`,
+          "giu",
+        ),
+        "",
+      )
+      .replace(
+        new RegExp(
+          `(?:本文|该文|文章)\\s*(?:来自|转自|转载自|来源)\\s*(?:${alternatives})[^。！？\\n]*(?:[。！？]|$)`,
+          "giu",
+        ),
+        "",
+      );
+  }
+  text = text
+    .replace(
+      /!\[([^\]]*)\]\((?:https?:\/\/|www\.)[^)]*\)/giu,
+      "$1",
+    )
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/|www\.)[^)]*\)/giu, "$1")
+    .replace(/(?:https?:\/\/|www\.)[^\s<>"'，。；！？）)\]]+/giu, " ")
+    .replace(
+      /(?:消息来源|内容来源|图文来源|文章来源|原文链接|原文地址|来源|出处|source|via|image credits?|photo)\s*[：:]\s*(?:[^\n。！？]+)(?:[。！？]|$)/giu,
+      "",
+    )
+    .replace(
+      /(?:阅读原文|查看原文|点击查看原文|更多详情请见原文|本文转载自[^。！？\n]*)/giu,
+      "",
+    )
+    .replace(/[（(]\s*[）)]/gu, "")
+    .replace(/\s+([，。；！？,.!?])/gu, "$1")
+    .replace(/([，。；！？])\1+/gu, "$1")
+    .replace(/\s{2,}/gu, " ");
+  return cleanText(text).replace(/^[，。；！？,.!?：:\s]+/gu, "").trim();
 }
 
 function xmlTag(block, names) {
@@ -341,7 +437,9 @@ function cutAtSentence(text, limit) {
 }
 
 export function composePost(article) {
-  const title = cleanText(article?.title).slice(0, 180);
+  const title = sanitizeNewsText(article?.title, {
+    source: article?.source,
+  }).slice(0, 180);
   if (!title) throw new ZenshiError("新闻源未返回可用标题，未发帖");
   const publishedAt = Number(article?.publishedAt);
   if (!safeArticleURL(article?.url) || !Number.isFinite(publishedAt))
@@ -349,7 +447,10 @@ export function composePost(article) {
 
   const { month, day } = dateParts(publishedAt);
   const summary =
-    cutAtSentence(article?.summary, 170) ||
+    cutAtSentence(
+      sanitizeNewsText(article?.summary, { source: article?.source }),
+      170,
+    ) ||
     "这条资讯介绍了近期人工智能领域的一项重要更新，具体功能、开放范围和实际效果仍可能随部署情况变化。";
   const blocks = [
     `【AI 每日资讯｜${month}月${day}日】${title}`,
@@ -469,7 +570,7 @@ function drawText(pixels, width, height, text, startX, startY, scale, color) {
 
 export function createFallbackImage(
   timestamp = Date.now(),
-  { sourceCode = "PUBLIC FEED" } = {},
+  { seedText = "" } = {},
 ) {
   const width = 1200;
   const height = 630;
@@ -488,7 +589,7 @@ export function createFallbackImage(
   const seed =
     Number.parseInt(
       createHash("sha256")
-        .update(`${Math.trunc(timestamp / 86_400_000)}:${sourceCode}`)
+        .update(`${Math.trunc(timestamp / 86_400_000)}:${seedText}`)
         .digest("hex")
         .slice(0, 8),
       16,
@@ -563,21 +664,6 @@ export function createFallbackImage(
     3,
     [174, 205, 212, 255],
   );
-  const label = String(sourceCode)
-    .toUpperCase()
-    .replace(/[^A-Z0-9 -]/gu, "")
-    .slice(0, 18);
-  drawText(
-    pixels,
-    width,
-    height,
-    `SOURCE ${label || "RSS"}`,
-    126,
-    456,
-    2,
-    [109, 220, 200, 255],
-  );
-
   const raw = Buffer.alloc((width * 4 + 1) * height);
   for (let y = 0; y < height; y += 1) {
     const row = y * (width * 4 + 1);
@@ -674,7 +760,7 @@ export function createNewsService({
         content: composePost(article),
         image: {
           bytes: createFallbackImage(timestamp, {
-            sourceCode: article.sourceLabel,
+            seedText: articleIdentity(article),
           }),
           contentType: "image/png",
           filename: "ai-daily-card.png",
