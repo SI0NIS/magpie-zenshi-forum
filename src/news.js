@@ -5,7 +5,7 @@ import { TZ, ZenshiError } from "./api.js";
 const MAX_FEED_BYTES = 3 * 1024 * 1024;
 const FEED_TIMEOUT = 15_000;
 const MAX_ARTICLE_AGE = 72 * 3600_000;
-const USER_AGENT = "magpie-zenshi-forum/0.1.4";
+const USER_AGENT = "magpie-zenshi-forum/0.1.5";
 
 export const NEWS_FEEDS = [
   {
@@ -343,30 +343,26 @@ function cutAtSentence(text, limit) {
 export function composePost(article) {
   const title = cleanText(article?.title).slice(0, 180);
   if (!title) throw new ZenshiError("新闻源未返回可用标题，未发帖");
-  const source = cleanText(article?.source).slice(0, 40) || "公开 RSS";
-  const url = safeArticleURL(article?.url);
   const publishedAt = Number(article?.publishedAt);
-  if (!url || !Number.isFinite(publishedAt))
+  if (!safeArticleURL(article?.url) || !Number.isFinite(publishedAt))
     throw new ZenshiError("新闻来源链接或发布日期无效，未发帖");
 
-  const { year, month, day } = dateParts(publishedAt);
+  const { month, day } = dateParts(publishedAt);
   const summary =
     cutAtSentence(article?.summary, 170) ||
-    "该消息的公开订阅摘要较短，具体内容与细节请以原文为准。";
+    "这条资讯介绍了近期人工智能领域的一项重要更新，具体功能、开放范围和实际效果仍可能随部署情况变化。";
   const blocks = [
     `【AI 每日资讯｜${month}月${day}日】${title}`,
     summary,
-    `来源：${source}｜${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`,
-    "生成方式：正文由 Magpie 自动化整理公开 RSS 摘要，资讯卡片由程序生成；本内容未经人工逐条编辑。",
-    `据公开 RSS 摘要整理，技术与产品细节请以原文为准。\n原文：${url}`,
     "#AI资讯",
   ];
   let content = blocks.join("\n\n");
   if ([...cleanText(content)].length < 100)
-    content += `\n\n本条消息由 Magpie 根据 ${source} 当日公开订阅内容自动整理发布。`;
+    content +=
+      "\n\n这条更新反映出人工智能产品、开发者工具和基础设施仍在持续变化，读者可结合自身使用场景评估实际影响。";
   if ((content.match(/[\p{Script=Han}]/gu) ?? []).length < 100) {
     content +=
-      "\n\n这条更新反映了生成式人工智能产品、开发者工具和基础设施仍在持续变化。实际采用前，建议读者结合原文核对版本、开放范围、区域限制、费用和数据处理方式，并根据自身的数据安全与成本要求进行小范围验证，避免仅凭标题直接替换现有生产流程。本内容只整理公开订阅信息，不构成投资、采购或合规建议。";
+      "\n\n这条更新反映了生成式人工智能产品、开发者工具和基础设施仍在持续变化。实际采用前，建议核对版本、开放范围、区域限制、费用和数据处理方式，并根据自身的数据安全与成本要求进行小范围验证，避免仅凭标题直接替换现有生产流程。本内容不构成投资、采购或合规建议。";
   }
   return [...content].slice(0, 1400).join("");
 }

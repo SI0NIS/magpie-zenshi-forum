@@ -35,10 +35,8 @@ const account = {
 
 const TEST_NEWS_CONTENT = [
   "【AI 每日资讯｜12月5日】OpenAI 发布新的智能体开发工具",
-  "OpenAI 公布面向开发者的智能体工作流更新，重点改善长任务执行、工具调用和结果核验，并补充部署与安全说明。相关能力将逐步向 API 用户开放，开发者需要关注模型、权限和费用变化。",
-  "来源：IT之家｜2026-12-05",
-  "据公开 RSS 摘要整理，技术与产品细节请以原文为准。",
-  "原文：https://www.ithome.com/0/000/001.htm",
+  "OpenAI 公布面向开发者的智能体工作流更新，重点改善长任务执行、工具调用和结果核验，并补充部署与安全说明。相关能力将逐步向 API 用户开放，开发者需要关注模型、权限和费用变化。企业团队还需要评估数据边界、调用稳定性、成本上限和部署节奏，并通过小范围验证确认实际效果。",
+  "#AI资讯",
 ].join("\n\n");
 const TEST_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lW0JxQAAAABJRU5ErkJggg==",
@@ -927,7 +925,7 @@ test("news parsing keeps dated AI items and rejects stale or unrelated high-weig
   );
 });
 
-test("composed AI news has at least 100 Han characters and keeps source, date and link", () => {
+test("composed AI news has at least 100 Han characters without attribution metadata", () => {
   const content = composePost({
     title: "OpenAI 发布新的智能体开发工具",
     summary:
@@ -938,12 +936,11 @@ test("composed AI news has at least 100 Han characters and keeps source, date an
   });
   assert.ok([...content].length >= 100);
   assert.match(content, /OpenAI 发布新的智能体开发工具/);
-  assert.match(content, /IT之家｜2026-12-05/);
-  assert.match(
-    content,
-    /生成方式：正文由 Magpie 自动化整理公开 RSS 摘要，资讯卡片由程序生成/,
-  );
-  assert.match(content, /https:\/\/www\.ithome\.com\/0\/000\/001\.htm/);
+  assert.equal(content.includes("来源："), false);
+  assert.equal(content.includes("原文："), false);
+  assert.equal(content.includes("RSS"), false);
+  assert.equal(content.includes("生成方式："), false);
+  assert.equal(content.includes("https://www.ithome.com"), false);
   assert.equal(/<script|alert\(1\)/u.test(content), false);
   assert.ok((content.match(/[\p{Script=Han}]/gu) ?? []).length >= 100);
 });
@@ -1096,8 +1093,10 @@ test("enabled account posts one sourced AI card and draws every daily free chanc
   assert.equal(posted.board, "feed");
   assert.equal(posted.mediaIds.length, 1);
   assert.ok([...posted.content].length >= 100);
-  assert.match(posted.content, /来源：IT之家/);
-  assert.match(posted.content, /https:\/\/www\.ithome\.com/);
+  assert.equal(posted.content.includes("来源："), false);
+  assert.equal(posted.content.includes("原文："), false);
+  assert.equal(posted.content.includes("生成方式："), false);
+  assert.equal(posted.content.includes("https://www.ithome.com"), false);
   const mediaRequest = state.requests.find(
     ({ path }) => path === "/api/forum/media",
   );
@@ -1224,8 +1223,18 @@ test("two enabled accounts post different articles and a third does not duplicat
   const third = makePlugin();
   assert.equal((await first.plugin.auth.checkin(() => accounts[0])).outcome, "claimed");
   assert.equal((await second.plugin.auth.checkin(() => accounts[1])).outcome, "claimed");
-  assert.match(first.state.posts[0].content, /000\/001\.htm/u);
-  assert.match(second.state.posts[0].content, /000\/002\.htm/u);
+  assert.match(first.state.posts[0].content, /OpenAI 发布新的智能体开发工具/u);
+  assert.match(
+    second.state.posts[0].content,
+    /开源模型发布新的多模态能力更新/u,
+  );
+  assert.notEqual(first.state.posts[0].content, second.state.posts[0].content);
+  assert.equal(
+    [first.state.posts[0], second.state.posts[0]].some(({ content }) =>
+      /ithome\.com|来源：|原文：|生成方式：/u.test(content),
+    ),
+    false,
+  );
   assert.deepEqual(news.calls[0].excludeUrls, []);
   assert.ok(
     news.calls[1].excludeUrls.includes(
