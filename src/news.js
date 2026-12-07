@@ -5,7 +5,7 @@ import { TZ, ZenshiError } from "./api.js";
 const MAX_FEED_BYTES = 3 * 1024 * 1024;
 const FEED_TIMEOUT = 15_000;
 const MAX_ARTICLE_AGE = 72 * 3600_000;
-const USER_AGENT = "magpie-zenshi-forum/0.1.3";
+const USER_AGENT = "magpie-zenshi-forum/0.1.4";
 
 export const NEWS_FEEDS = [
   {
@@ -357,6 +357,7 @@ export function composePost(article) {
     `【AI 每日资讯｜${month}月${day}日】${title}`,
     summary,
     `来源：${source}｜${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`,
+    "生成方式：正文由 Magpie 自动化整理公开 RSS 摘要，资讯卡片由程序生成；本内容未经人工逐条编辑。",
     `据公开 RSS 摘要整理，技术与产品细节请以原文为准。\n原文：${url}`,
     "#AI资讯",
   ];

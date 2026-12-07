@@ -219,21 +219,51 @@ export function createDailyActivity({
       lastNews = null;
     }
 
+    const excludeUrls = new Set(
+      lastNews?.url ? [lastNews.url] : [],
+    );
+    try {
+      const recent = await store.recentNews?.();
+      for (const record of Array.isArray(recent) ? recent : []) {
+        if (typeof record?.url === "string" && record.url)
+          excludeUrls.add(record.url);
+      }
+    } catch {
+      // The per-account record above still prevents this account from repeating.
+    }
+
     let prepared;
     try {
       await stateUpdate(auth.accountId, day, "post", {
         phase: "preparing",
       });
-      prepared = await news.latest({
-        signal,
-        excludeUrls: lastNews?.url ? [lastNews.url] : [],
-      });
-      if (
-        typeof prepared?.content !== "string" ||
-        [...prepared.content].length < 100 ||
-        !prepared.image
-      )
-        throw new ZenshiError("AI 资讯正文或配图格式无效，未上传");
+      for (let attempt = 0; attempt < 3 && !prepared; attempt += 1) {
+        const candidate = await news.latest({
+          signal,
+          excludeUrls: [...excludeUrls],
+        });
+        if (
+          typeof candidate?.content !== "string" ||
+          [...candidate.content].length < 100 ||
+          !candidate.image
+        )
+          throw new ZenshiError("AI 资讯正文或配图格式无效，未上传");
+        const articleUrl = candidate.article?.url;
+        if (typeof articleUrl !== "string" || !articleUrl)
+          throw new ZenshiError("AI 资讯缺少原文链接，未上传");
+        if (
+          typeof store.claimNews !== "function" ||
+          (await store.claimNews(day, articleUrl))
+        ) {
+          prepared = candidate;
+          break;
+        }
+        excludeUrls.add(articleUrl);
+      }
+      if (!prepared)
+        throw new ZenshiError(
+          "今日可选 AI 资讯已被其他 Zenshi 账户使用，未重复发帖",
+        );
       await stateUpdate(auth.accountId, day, "post", {
         phase: "uploading",
         articleUrl: prepared.article?.url,

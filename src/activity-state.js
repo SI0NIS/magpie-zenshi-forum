@@ -3,6 +3,7 @@ import {
   mkdir,
   open,
   readFile,
+  readdir,
   rename,
   stat,
   unlink,
@@ -96,6 +97,10 @@ export function createActivityStore(directory) {
 
   function lastNewsPath(accountId) {
     return join(requireRoot(), `${accountHash(accountId)}.last-news.json`);
+  }
+
+  function newsClaimsPath() {
+    return join(requireRoot(), "news-claims");
   }
 
   function enabledPath(accountId) {
@@ -229,6 +234,58 @@ export function createActivityStore(directory) {
         throw new ZenshiError("无法保存最近 AI 资讯记录");
       }
       return record;
+    },
+
+    async recentNews() {
+      const root = requireRoot();
+      let names;
+      try {
+        names = await readdir(root);
+      } catch (error) {
+        if (error?.code === "ENOENT") return [];
+        throw new ZenshiError("无法读取最近 AI 资讯记录");
+      }
+      const records = [];
+      for (const name of names) {
+        if (!name.endsWith(".last-news.json")) continue;
+        try {
+          const record = await readJSON(join(root, name), null);
+          if (record && typeof record.url === "string" && record.url)
+            records.push(record);
+        } catch {
+          // A damaged account record must not prevent another account from posting.
+        }
+      }
+      return records;
+    },
+
+    async claimNews(day, url) {
+      assertDay(day);
+      if (typeof url !== "string" || !url)
+        throw new ZenshiError("AI 资讯链接无效，未占用今日资讯");
+      const directory = newsClaimsPath();
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const identity = createHash("sha256").update(url).digest("hex");
+      const path = join(directory, `${day}-${identity}.json`);
+      const record = {
+        version: 1,
+        day,
+        url,
+        claimedAt: Date.now(),
+      };
+      try {
+        const file = await open(path, "wx", 0o600);
+        try {
+          await file.writeFile(`${JSON.stringify(record, null, 2)}\n`);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        return true;
+      } catch (error) {
+        if (error?.code === "EEXIST") return false;
+        throw new ZenshiError("无法锁定今日 AI 资讯，未执行发帖");
+      }
     },
   };
 }

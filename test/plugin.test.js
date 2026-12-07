@@ -49,11 +49,13 @@ function memoryActivity({ enabled = false } = {}) {
   const enabledAccounts = new Set(enabled ? [account.accountId] : []);
   const states = new Map();
   const lastNews = new Map();
+  const newsClaims = new Set();
   const key = (accountId, day, kind) => `${accountId}/${day}/${kind}`;
   return {
     enabledAccounts,
     states,
     lastNews,
+    newsClaims,
     available: () => true,
     async isEnabled(accountId) {
       return enabledAccounts.has(accountId);
@@ -104,6 +106,15 @@ function memoryActivity({ enabled = false } = {}) {
       lastNews.set(accountId, structuredClone(value));
       return structuredClone(value);
     },
+    async recentNews() {
+      return [...lastNews.values()].map((value) => structuredClone(value));
+    },
+    async claimNews(day, url) {
+      const claim = `${day}/${url}`;
+      if (newsClaims.has(claim)) return false;
+      newsClaims.add(claim);
+      return true;
+    },
   };
 }
 
@@ -122,6 +133,34 @@ function fakeNews(content = TEST_NEWS_CONTENT) {
           publishedAt: NOW - 20 * 60_000,
         },
         content,
+        image: {
+          bytes: TEST_PNG,
+          contentType: "image/png",
+          filename: "ai-daily-card.png",
+          source: "generated-card",
+        },
+      };
+    },
+  };
+}
+
+function multiArticleNews(articles) {
+  const calls = [];
+  return {
+    calls,
+    async latest(options = {}) {
+      const excludeUrls = [...(options.excludeUrls ?? [])];
+      calls.push({ ...options, excludeUrls });
+      const excluded = new Set(excludeUrls);
+      const article = articles.find(({ url }) => !excluded.has(url));
+      if (!article) throw new Error("synthetic no unused AI article");
+      return {
+        article: {
+          source: "IT之家",
+          sourceLabel: "ITHOME",
+          ...article,
+        },
+        content: composePost(article),
         image: {
           bytes: TEST_PNG,
           contentType: "image/png",
@@ -900,6 +939,10 @@ test("composed AI news has at least 100 Han characters and keeps source, date an
   assert.ok([...content].length >= 100);
   assert.match(content, /OpenAI 发布新的智能体开发工具/);
   assert.match(content, /IT之家｜2026-12-05/);
+  assert.match(
+    content,
+    /生成方式：正文由 Magpie 自动化整理公开 RSS 摘要，资讯卡片由程序生成/,
+  );
   assert.match(content, /https:\/\/www\.ithome\.com\/0\/000\/001\.htm/);
   assert.equal(/<script|alert\(1\)/u.test(content), false);
   assert.ok((content.match(/[\p{Script=Han}]/gu) ?? []).length >= 100);
@@ -971,15 +1014,46 @@ test("daily activity state is account-specific, atomic and stores no session sec
   await store.setLastNews(account.accountId, {
     url: "https://www.ithome.com/0/000/001.htm",
   });
+  await store.setLastNews("Zenshi-6", {
+    url: "https://www.ithome.com/0/000/002.htm",
+  });
   assert.match(
     (await store.lastNews(account.accountId)).url,
     /ithome\.com/u,
   );
+  assert.equal((await store.recentNews()).length, 2);
+  const concurrentClaims = await Promise.all([
+    store.claimNews("2026-12-05", "https://www.ithome.com/0/000/003.htm"),
+    store.claimNews("2026-12-05", "https://www.ithome.com/0/000/003.htm"),
+  ]);
+  assert.equal(concurrentClaims.filter(Boolean).length, 1);
+  assert.equal(concurrentClaims.includes(false), true);
+  assert.equal(
+    await store.claimNews("2026-12-05", "https://www.ithome.com/0/000/003.htm"),
+    false,
+  );
   const root = join(directory, "zenshi-forum", "daily-activity");
-  const files = await readdir(root);
-  assert.ok(files.every((name) => !name.includes(account.accountId)));
+  const entries = await readdir(root, { withFileTypes: true });
+  const files = entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name);
+  const claimFiles = (
+    await readdir(join(root, "news-claims"), { withFileTypes: true })
+  )
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name);
+  assert.ok(
+    [...files, ...claimFiles].every(
+      (name) => !name.includes(account.accountId),
+    ),
+  );
   const persisted = (
-    await Promise.all(files.map((name) => readFile(join(root, name), "utf8")))
+    await Promise.all([
+      ...files.map((name) => readFile(join(root, name), "utf8")),
+      ...claimFiles.map((name) =>
+        readFile(join(root, "news-claims", name), "utf8"),
+      ),
+    ])
   ).join("\n");
   assert.equal(persisted.includes(SECRETS.rotated), false);
 });
@@ -1083,6 +1157,87 @@ test("the next Beijing day excludes the previous post and uses a new daily journ
     "https://www.ithome.com/0/000/001.htm",
   ]);
   assert.equal(activity.states.has("Zenshi-5/2026-12-06/draw"), true);
+});
+
+test("two enabled accounts post different articles and a third does not duplicate either", async (t) => {
+  const parent = resolve(process.env.ZENSHI_TEST_TMP ?? tmpdir());
+  const directory = await mkdtemp(join(parent, "zenshi-multi-account-test-"));
+  t.after(async () => {
+    if (
+      dirname(resolve(directory)) === parent &&
+      basename(directory).startsWith("zenshi-multi-account-test-")
+    )
+      await rm(directory, { recursive: true });
+  });
+
+  const accounts = [
+    account,
+    { ...account, accountId: "Zenshi-6" },
+    { ...account, accountId: "Zenshi-7" },
+  ];
+  const activity = createActivityStore(directory);
+  for (const current of accounts)
+    await activity.setEnabled(current.accountId, true);
+
+  const articles = [
+    {
+      title: "OpenAI 发布新的智能体开发工具",
+      summary:
+        "OpenAI 公布面向开发者的智能体工作流更新，重点改善长任务执行、工具调用和结果核验。相关能力将逐步向 API 用户开放。",
+      url: "https://www.ithome.com/0/000/001.htm",
+      publishedAt: NOW - 20 * 60_000,
+    },
+    {
+      title: "开源模型发布新的多模态能力更新",
+      summary:
+        "开源模型社区发布多模态能力更新，新增图像理解、文档读取和工具调用支持。开发者需要关注许可、显存占用与部署成本。",
+      url: "https://www.ithome.com/0/000/002.htm",
+      publishedAt: NOW - 10 * 60_000,
+    },
+  ];
+  const news = multiArticleNews(articles);
+  const seen = new Set();
+  const attempts = {
+    async reserve(accountId, reset) {
+      const id = `${accountId}/${reset}`;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    },
+  };
+  const makePlugin = () => {
+    const { state, fetch } = createMock();
+    return {
+      state,
+      plugin: createProvider({
+        fetch,
+        now: () => NOW,
+        activity,
+        news,
+        attempts,
+      }),
+    };
+  };
+
+  const first = makePlugin();
+  const second = makePlugin();
+  const third = makePlugin();
+  assert.equal((await first.plugin.auth.checkin(() => accounts[0])).outcome, "claimed");
+  assert.equal((await second.plugin.auth.checkin(() => accounts[1])).outcome, "claimed");
+  assert.match(first.state.posts[0].content, /000\/001\.htm/u);
+  assert.match(second.state.posts[0].content, /000\/002\.htm/u);
+  assert.deepEqual(news.calls[0].excludeUrls, []);
+  assert.ok(
+    news.calls[1].excludeUrls.includes(
+      "https://www.ithome.com/0/000/001.htm",
+    ),
+  );
+
+  const thirdResult = await third.plugin.auth.checkin(() => accounts[2]);
+  assert.equal(thirdResult.outcome, "failed");
+  assert.match(thirdResult.message, /未上传|可选 AI 资讯/);
+  assert.equal(third.state.posts.length, 0);
+  assert.equal(third.state.media.length, 0);
 });
 
 test("a post committed before its reply was lost is reconciled without reposting", async () => {

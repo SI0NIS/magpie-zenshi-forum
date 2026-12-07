@@ -12,7 +12,7 @@ const META_TIMEOUT = 15_000;
 const MODEL_TIMEOUT = 6500;
 const MODEL_RETRY_DELAY = 250;
 const JSON_LIMIT = 2 * 1024 * 1024;
-const USER_AGENT = "magpie-zenshi-forum/0.1.3";
+const USER_AGENT = "magpie-zenshi-forum/0.1.4";
 const BROWSER_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
