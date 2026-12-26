@@ -1,13 +1,13 @@
 # Zenshi 插件协议研究记录
 
-核对日期：2026-12-07。以下结论来自 Zenshi 当前网页 HTML、Next.js 客户端资源、公开接口和本地模拟联调。站点实现可能变化，生产行为以实际返回为准。
+核对日期：2026-12-26。依据 [3.0 公告](https://zenshi.cc.cd/api/forum/announcements)、[论坛](https://zenshi.cc.cd/forum)公开页面及客户端资源更新。写入流程仅使用模拟服务验证，生产行为以实际返回为准。
 
 ## 登录与会话
 
 - 登录页地址为 `https://zenshi.cc.cd/login`，支持 `next` 参数返回 `/forum/api-keys`。
 - `GET /api/auth/session` 在未登录时返回 `{"user":null}`；插件只把非空 `user` 视为有效网页会话。
-- 普通密码登录由前端向 `POST /api/auth/login` 提交邮箱、密码和 `turnstileToken`。当前前端只在注册和找回密码流程要求 Turnstile；普通登录仍携带空字符串字段。
-- 登录响应可能包含 `requiresTwoFactor`/`challengeToken` 或 `requiresEmailVerification`。插件不会尝试绕过这两种流程。
+- 普通密码登录使用 `POST /api/auth/login`。如需 Turnstile、二次验证或邮箱验证，请在网页完成。
+- 登录响应兼容 `requiresTwoFactor`、`requiresVerification` 和旧版 `requiresEmailVerification`。未领取时若签到状态包含 `linkError` 或 `checkin.errorMessage`，不会发起签到提交或回显站点原文。
 - 会话 Cookie 名为 `zenshi_session`，观察到 `Secure; HttpOnly; SameSite=lax`。密码登录可以返回新的 `Set-Cookie`。
 - 插件只从用户提供的 Cookie 头、单个 Cookie 值或 Cookie 导出 JSON 中保留 `zenshi_session`，不会保存其他站点 Cookie。
 
@@ -42,9 +42,9 @@
 | 接口 | 用途 |
 | --- | --- |
 | `GET /api/forum/raffle` | 读取 `today` 任务状态、活动状态、免费机会、累计抽数和近期战报 |
-| `POST /api/forum/raffle/draw` | 消耗一次已获得的免费机会，响应包含本次 `draw.id`、状态和点数 |
+| `POST /api/forum/raffle/draw` | 消耗一次免费机会。只有 `settlement` 而无有效 `draw` 时回读并停止，不认定奖励到账 |
 | `POST /api/forum/media` | 以 multipart 字段 `file` 上传 PNG/JPEG/WebP/GIF，读取 `media.id` |
-| `POST /api/forum/posts` | 以 `content`、`mediaIds` 和 `board=feed` 发布带图公开动态 |
+| `POST /api/forum/posts` | `board=feed`、`section=news`、`postType=news`、`contentFormat=markdown`、`minTrustLevel=0`，附 `content` 和 `mediaIds` |
 | `GET /api/forum/posts/:id` | 回读帖子状态与内容元数据 |
 
 `GET /api/forum/raffle` 是幂等状态读取；`POST /api/forum/raffle/draw` 与 `POST /api/forum/posts` 都会改变站点状态。插件在写入前分别用原子文件锁保存每日阶段和提交基线，避免 Magpie 调度重叠或容器重启后重复发帖/抽箱。
@@ -60,7 +60,7 @@
 ## 自动化防重与未知结果
 
 - 每个账户、每个北京时间自然日最多发布一条自动资讯；`APPROVED` 与 `PENDING` 都算已提交，当天不会重复发帖。
-- 抽箱前先读取 `totalDraws` 和免费机会；每次 POST 后回读 `recentDraws`、`totalDraws` 与剩余机会。
+- 抽箱前先读取免费机会；每次 POST 后回读 `recentDraws`、`totalDraws` 与剩余机会。全站累计抽数变化不能单独作为本账户成功的凭据。
 - POST 超时、连接中断或响应损坏时标记为未知结果。若帖子任务状态显示已提交，则按已提交处理；若抽箱战报未确认变化，则本时段停止后续抽取，等待下一次签到调度复核。
 - 单次运行最多处理 20 次免费机会；不会购买机会、发送邀请、跨账户复用 Cookie 或自动创建/吊销 API Key。
 - 自动化开关按账户独立保存，默认关闭。启用一个账户不会连带启用同安装下的其他 Zenshi 账户。

@@ -32,7 +32,7 @@ const ACTIONS = [
     id: "daily-automation",
     label: "启用本账户每日 AI 任务",
     confirm:
-      "开启后，本账户会通过 Magpie 每日签到调度发布一条约 100 字以上的公开 AI 资讯和配图，并开启当日免费点数宝箱机会。不会购买或邀请，也不会让同安装下的其他 Zenshi 账户自动执行。",
+      "开启后，本账户会通过 Magpie 每日签到调度在 AI 快讯频道公开发布一条附来源和生成说明的图文资讯，并开启当日免费 Z币宝箱。不会购买或邀请，也不会让其他账户自动执行。",
   },
   { id: "console-page", label: "打开 Zenshi API 与用量" },
   { id: "keys-page", label: "打开 Zenshi API Key 管理" },
@@ -633,7 +633,7 @@ export function createProvider({
               ? "关闭本账户每日 AI 任务"
               : "启用本账户每日 AI 任务",
             confirm: automationOn
-              ? "关闭后，本账户将不再随 Magpie 每日签到自动发帖或开启点数宝箱。"
+              ? "关闭后，本账户将不再随 Magpie 每日签到自动发帖或开启 Z币宝箱。"
               : action.confirm,
           }
         : action,
@@ -908,6 +908,8 @@ export function createProvider({
       async checkin(getAuth) {
         const auth = await getAuth();
         const checked = await checkin(auth);
+        if (checked.outcome === "failed" || checked.outcome === "captcha")
+          return checked;
         let daily;
         try {
           daily = await dailyActivity.run(auth);
@@ -919,23 +921,12 @@ export function createProvider({
           };
         }
         if (!daily?.message) return checked;
+        const summary = checked.message || (checked.outcome === "done" ? "今日已签到" : "");
         const message = [
-          ...`${checked.message ? `${checked.message}；` : ""}${daily.message}`,
+          ...[summary, `论坛任务：${daily.message}`].filter(Boolean).join("；"),
         ]
           .slice(0, 300)
           .join("");
-        if (
-          daily.retry === true &&
-          checked.outcome !== "captcha" &&
-          checked.outcome !== "failed"
-        ) {
-          const { until: _until, ...retryable } = checked;
-          return {
-            ...retryable,
-            outcome: "failed",
-            message,
-          };
-        }
         return { ...checked, message };
       },
     },

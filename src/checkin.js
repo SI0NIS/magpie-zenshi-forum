@@ -55,7 +55,8 @@ export function createCheckin(api, attempts, now = Date.now) {
         };
       }
 
-      const status = statusOf((await api.checkinStatus(cookie)).payload);
+      const { payload } = await api.checkinStatus(cookie);
+      const status = statusOf(payload);
       if (
         !status ||
         typeof status.claimed !== "boolean" ||
@@ -68,6 +69,12 @@ export function createCheckin(api, attempts, now = Date.now) {
         };
       }
       if (status.claimed) return { outcome: "done", until };
+      if (payload.linkError || status.errorMessage) {
+        return {
+          outcome: "failed",
+          message: "Zenshi 提示账户关联或签到异常，未提交；请到网页核对",
+        };
+      }
       if (status.pending === true) {
         return {
           outcome: "failed",

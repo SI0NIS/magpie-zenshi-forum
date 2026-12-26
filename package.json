@@ -1,6 +1,6 @@
 {
   "name": "magpie-zenshi-forum",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Zenshi provider for Magpie: combined API-key and browser-session login, model discovery, CNY usage, daily check-in, sourced AI news posts with generated images, and free raffle draws",
   "private": true,
   "type": "module",
@@ -32,7 +32,7 @@
     "icon": "https://zenshi.cc.cd/zenshi-forum-logo.png",
     "summary": {
       "en": "Zenshi OpenAI-compatible provider with combined API-key and browser-session login, model discovery, live usage, daily check-in, sourced AI news posts with generated images, and free raffle draws.",
-      "zh": "Zenshi 供应商：API Key 与网页会话联合登录、模型发现、实时用量与每日签到，并可为单个账户每日发布带配图的公开 AI 资讯、自动抽取免费点数宝箱。"
+      "zh": "Zenshi 供应商：API Key 与网页会话联合登录、模型发现、实时用量与每日签到，可按账户启用 AI 快讯配图发帖与免费 Z币宝箱。"
     }
   }
 }

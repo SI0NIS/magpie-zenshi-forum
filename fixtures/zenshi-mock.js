@@ -71,6 +71,7 @@ function usagePayload(state, period) {
 
 function checkinPayload(state) {
   return {
+    ...(state.linkError ? { linkError: state.linkError } : {}),
     checkin: {
       claimed: state.claimed,
       pending: state.pending,
@@ -128,7 +129,7 @@ function rafflePayload(state) {
   };
 }
 
-export function createMock({ reset = RESET } = {}) {
+export function createMock({ reset = RESET, now = NOW } = {}) {
   const state = {
     reset,
     requests: [],
@@ -203,6 +204,7 @@ export function createMock({ reset = RESET } = {}) {
     pending: false,
     rewardCents: 41,
     checkinText: "",
+    linkError: "",
     challenge: false,
     claims: 0,
     claimError: "",
@@ -210,6 +212,7 @@ export function createMock({ reset = RESET } = {}) {
     stream: true,
     dailyFirstPost: false,
     longImagePost: false,
+    drawSettlement: false,
     posts: [],
     media: [],
     postStatus: "APPROVED",
@@ -261,7 +264,8 @@ export function createMock({ reset = RESET } = {}) {
 
     if (url.origin === NEWS_ORIGIN) {
       if (record.path === "/rss/")
-        return new Response(MOCK_NEWS_XML, {
+        return new Response(MOCK_NEWS_XML.replace(/<pubDate>.*?<\/pubDate>/u,
+          `<pubDate>${new Date(now - 20 * 60_000).toUTCString()}</pubDate>`), {
           headers: { "Content-Type": "application/rss+xml; charset=utf-8" },
         });
       if (record.path === "/images/mock-ai.png")
@@ -430,6 +434,10 @@ export function createMock({ reset = RESET } = {}) {
           media: mediaIds.map((id) => state.media.find((row) => row.id === id)),
           mediaIds,
           board: submitted.board,
+          section: submitted.section,
+          postType: submitted.postType,
+          contentFormat: submitted.contentFormat,
+          minTrustLevel: submitted.minTrustLevel,
           status: state.postStatus,
           createdAt: Date.now(),
         };
@@ -467,6 +475,12 @@ export function createMock({ reset = RESET } = {}) {
             { status: 409 },
           );
         state.drawsUsed += 1;
+        if (state.drawSettlement) {
+          return json({
+            settlement: { message: "synthetic settlement complete" },
+            chancesAvailable: rafflePayload(state).chancesAvailable,
+          });
+        }
         const pointsAwarded = 1 + (state.raffleDraws.length % 3);
         const draw = {
           id: `raffle_draw_${state.raffleDraws.length + 1}`,

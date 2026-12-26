@@ -4,6 +4,7 @@ import { createMock, SECRETS } from "./zenshi-mock.js";
 // Installed before the real Magpie host captures fetch. An unknown route
 // cannot escape this process or reach the production Zenshi site.
 const { fetch, state } = createMock({
+  now: Date.now(),
   reset: new Date(Date.now() + 12 * 3_600_000).toISOString(),
 });
 let firstPrimaryList = true;

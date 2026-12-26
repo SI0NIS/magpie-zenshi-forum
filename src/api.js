@@ -12,7 +12,7 @@ const META_TIMEOUT = 15_000;
 const MODEL_TIMEOUT = 6500;
 const MODEL_RETRY_DELAY = 250;
 const JSON_LIMIT = 2 * 1024 * 1024;
-const USER_AGENT = "magpie-zenshi-forum/0.1.6";
+const USER_AGENT = "magpie-zenshi-forum/0.1.7";
 const BROWSER_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -371,7 +371,7 @@ export function createAPI(fetchImpl) {
           "此 Zenshi 账户启用了二次验证；请改用浏览器会话登录方式",
         );
       }
-      if (data?.requiresEmailVerification === true) {
+      if (data?.requiresVerification === true || data?.requiresEmailVerification === true) {
         throw new ZenshiError("此 Zenshi 账户仍需邮箱验证；请先在网页完成验证");
       }
       if (!result.refreshed) {
@@ -393,13 +393,17 @@ export function createAPI(fetchImpl) {
         period,
       }),
 
-    checkinStatus: (cookie, signal) =>
-      control(
+    async checkinStatus(cookie, signal) {
+      const result = await control(
         "/api/forum/daily-checkin",
         "Zenshi 签到状态查询",
         cookie,
         signal,
-      ),
+      );
+      if (result.payload?.error)
+        throw new ZenshiError("Zenshi 签到状态查询异常，请到网页核对");
+      return result;
+    },
 
     async claim(cookie, { signal } = {}) {
       const result = await json("/api/forum/daily-checkin", {
@@ -416,7 +420,7 @@ export function createAPI(fetchImpl) {
     async raffle(cookie, signal) {
       const result = await control(
         "/api/forum/raffle",
-        "Zenshi 点数宝箱状态查询",
+        "Zenshi Z币宝箱状态查询",
         cookie,
         signal,
       );
@@ -425,7 +429,7 @@ export function createAPI(fetchImpl) {
 
     async drawRaffle(cookie, { signal } = {}) {
       const result = await json("/api/forum/raffle/draw", {
-        label: "Zenshi 点数宝箱开启",
+        label: "Zenshi Z币宝箱开启",
         method: "POST",
         body: {},
         cookie,
@@ -511,6 +515,10 @@ export function createAPI(fetchImpl) {
           content: text,
           mediaIds,
           board,
+          section: "news",
+          postType: "news",
+          contentFormat: "markdown",
+          minTrustLevel: 0,
           helpRequest: undefined,
           location: undefined,
           contentWarning: undefined,

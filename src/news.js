@@ -5,7 +5,7 @@ import { TZ, ZenshiError } from "./api.js";
 const MAX_FEED_BYTES = 3 * 1024 * 1024;
 const FEED_TIMEOUT = 15_000;
 const MAX_ARTICLE_AGE = 72 * 3600_000;
-const USER_AGENT = "magpie-zenshi-forum/0.1.6";
+const USER_AGENT = "magpie-zenshi-forum/0.1.7";
 
 export const NEWS_FEEDS = [
   {
@@ -277,6 +277,19 @@ function safeArticleURL(value, base) {
   }
 }
 
+function articleSource(article) {
+  const href = safeArticleURL(article?.url);
+  if (!href || href.length > 600 || /[\[\]()`\\]/u.test(href)) return;
+  const { origin } = new URL(href);
+  const feed = NEWS_FEEDS.find(
+    (entry) =>
+      new URL(entry.url).origin === origin ||
+      (entry.id === "36kr" && origin === "https://36kr.com"),
+  );
+  if (feed && (!article.sourceId || article.sourceId === feed.id))
+    return { name: feed.name, href };
+}
+
 function linkFrom(block, base) {
   const href = xmlAttr(block, "link", "href");
   if (href) return safeArticleURL(href, base);
@@ -442,7 +455,8 @@ export function composePost(article) {
   }).slice(0, 180);
   if (!title) throw new ZenshiError("新闻源未返回可用标题，未发帖");
   const publishedAt = Number(article?.publishedAt);
-  if (!safeArticleURL(article?.url) || !Number.isFinite(publishedAt))
+  const source = articleSource(article);
+  if (!source || !Number.isFinite(publishedAt))
     throw new ZenshiError("新闻来源链接或发布日期无效，未发帖");
 
   const { month, day } = dateParts(publishedAt);
@@ -465,7 +479,9 @@ export function composePost(article) {
     content +=
       "\n\n这条更新反映了生成式人工智能产品、开发者工具和基础设施仍在持续变化。实际采用前，建议核对版本、开放范围、区域限制、费用和数据处理方式，并根据自身的数据安全与成本要求进行小范围验证，避免仅凭标题直接替换现有生产流程。本内容不构成投资、采购或合规建议。";
   }
-  return [...content].slice(0, 1400).join("");
+  const footer = `\n\n来源：${source.name}\n原文：${source.href}\n生成方式：程序自动整理 RSS 摘要并生成配图。`;
+  const body = content.replace(/[\[\]<>`\\]/gu, " ");
+  return [...body].slice(0, 1400 - [...footer].length).join("") + footer;
 }
 
 const FONT = {
@@ -750,7 +766,9 @@ export function createNewsService({
       const articles = results.flatMap((result) =>
         result.status === "fulfilled" ? result.value : [],
       );
-      const article = chooseArticle(articles, timestamp, { excludeUrls });
+      const article = chooseArticle(articles.filter(articleSource), timestamp, {
+        excludeUrls,
+      });
       if (!article)
         throw new ZenshiError(
           "公开 RSS 在最近 72 小时内没有找到可用 AI 资讯，未发帖",

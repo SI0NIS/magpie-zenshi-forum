@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -338,6 +338,33 @@ test("password login rejects two-factor and email-verification challenges withou
   assert.equal(verification.type, "failed");
   assert.match(verification.error, /邮箱验证/);
   assert.equal(state.requests.length, 2);
+});
+
+test("3.0 email verification challenge does not continue to session discovery", async () => {
+  const { plugin, state } = setup();
+  state.intercept = () => Response.json({ requiresVerification: true });
+  const verification = await plugin.auth.methods[1].authorize({
+    email: "synthetic@example.test",
+    password: "mock-verification-input",
+  });
+  assert.equal(verification.type, "failed");
+  assert.match(verification.error, /邮箱验证/);
+  assert.deepEqual(state.requests.map(({ path }) => path), ["/api/auth/login"]);
+});
+
+test("link-error check-in status is not followed by a POST claim", async () => {
+  const { plugin, state } = setup();
+  state.linkError = "synthetic account mismatch";
+  const checked = await plugin.auth.checkin(() => account);
+  assert.equal(checked.outcome, "failed");
+  assert.match(checked.message, /账户关联或签到异常/);
+  assert.equal(state.claims, 0);
+  assert.equal(
+    state.requests.filter(
+      ({ path, method }) => path === "/api/forum/daily-checkin" && method === "POST",
+    ).length,
+    0,
+  );
 });
 
 test("browser-session login validates the session and account without retaining unrelated cookies", async () => {
@@ -925,7 +952,7 @@ test("news parsing keeps dated AI items and rejects stale or unrelated high-weig
   );
 });
 
-test("composed AI news has at least 100 Han characters without attribution metadata", () => {
+test("composed AI news credits the original RSS source and discloses automation", () => {
   const content = composePost({
     title: "OpenAI 发布新的智能体开发工具",
     summary:
@@ -937,16 +964,24 @@ test("composed AI news has at least 100 Han characters without attribution metad
   assert.ok([...content].length >= 100);
   assert.match(content, /OpenAI 发布新的智能体开发工具/);
   assert.match(content, /Arena（ arena\.ai ）平台/);
-  assert.equal(content.includes("IT之家"), false);
+  assert.equal(content.split("IT之家").length, 2);
   assert.equal(content.includes("36氪"), false);
   assert.equal(content.includes("消息，"), false);
-  assert.equal(content.includes("来源："), false);
-  assert.equal(content.includes("原文："), false);
-  assert.equal(content.includes("RSS"), false);
-  assert.equal(content.includes("生成方式："), false);
-  assert.equal(content.includes("https://www.ithome.com"), false);
+  assert.match(content, /来源：IT之家\n原文：https:\/\/www\.ithome\.com\/0\/000\/001\.htm\n生成方式：.*RSS.*配图/u);
   assert.equal(/<script|alert\(1\)/u.test(content), false);
   assert.ok((content.match(/[\p{Script=Han}]/gu) ?? []).length >= 100);
+});
+
+test("news attribution only accepts known HTTPS sources without Markdown injection", () => {
+  const article = { title: "AI [链接](javascript:bad)", publishedAt: NOW };
+  for (const url of [
+    "http://openai.com/article",
+    "https://openai.com.evil.test/article",
+    "https://openai.com/article)[link](javascript:bad)",
+  ]) assert.throws(() => composePost({ ...article, url }), /来源链接/u);
+  const content = composePost({ ...article, url: "https://36kr.com/p/123" });
+  assert.match(content, /来源：36氪/u);
+  assert.doesNotMatch(content, /\]\(/u);
 });
 
 test("an English-only source still gets a Chinese contextual paragraph", () => {
@@ -1065,6 +1100,50 @@ test("daily activity state is account-specific, atomic and stores no session sec
   assert.equal(persisted.includes(SECRETS.rotated), false);
 });
 
+test("empty daily journals pause forum writes without hiding a confirmed check-in", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenshi-legacy-"));
+  context.after(() => rm(directory, { recursive: true }));
+  const activity = createActivityStore(directory);
+  const { options, state, advance } = setup();
+  const plugin = createProvider({ ...options, activity });
+  await activity.setEnabled(account.accountId, true);
+  const root = join(directory, "zenshi-forum", "daily-activity");
+  for (const kind of ["draw", "post"]) {
+    await activity.begin(account.accountId, "2026-12-05", kind);
+    const name = (await readdir(root)).find((file) => file.endsWith(`-${kind}.json`));
+    await writeFile(join(root, name), "");
+    const result = await plugin.auth.checkin(() => account);
+    assert.equal(result.outcome, kind === "draw" ? "claimed" : "done");
+    assert.equal(result.until, RESET);
+    assert.match(result.message, /论坛记录损坏/);
+    assert.equal(await readFile(join(root, name), "utf8"), "");
+  }
+  assert.equal(state.claims, 1);
+  assert.equal(state.requests.some(({ path }) => /raffle|posts|media/.test(path)), false);
+  advance(86_400_000);
+  await plugin.auth.checkin(() => account);
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.raffleDraws.length, 3);
+});
+
+test("global raffle traffic does not confirm a lost personal draw", async () => {
+  const { plugin, state, advance } = setup({ activityOn: true });
+  let attempts = 0;
+  state.intercept = ({ path }) => {
+    if (path !== "/api/forum/raffle/draw") return;
+    attempts += 1;
+    state.raffleDraws.push({ id: "another-user" });
+    throw new Error("synthetic interruption");
+  };
+  const result = await plugin.auth.checkin(() => account);
+  assert.equal(result.outcome, "claimed");
+  assert.match(result.message, /结果未知/);
+  advance(3_600_000);
+  await plugin.auth.checkin(() => account);
+  assert.equal(attempts, 1);
+  assert.equal(state.drawsUsed, 0);
+});
+
 test("daily forum automation is opt-in per session account", async () => {
   const { plugin, state, news } = setup();
   const checked = await plugin.auth.checkin(() => account);
@@ -1101,12 +1180,13 @@ test("enabled account posts one sourced AI card and draws every daily free chanc
 
   const posted = state.posts[0];
   assert.equal(posted.board, "feed");
+  assert.equal(posted.section, "news");
+  assert.equal(posted.postType, "news");
+  assert.equal(posted.contentFormat, "markdown");
+  assert.equal(posted.minTrustLevel, 0);
   assert.equal(posted.mediaIds.length, 1);
   assert.ok([...posted.content].length >= 100);
-  assert.equal(posted.content.includes("来源："), false);
-  assert.equal(posted.content.includes("原文："), false);
-  assert.equal(posted.content.includes("生成方式："), false);
-  assert.equal(posted.content.includes("https://www.ithome.com"), false);
+  assert.equal(posted.content, TEST_NEWS_CONTENT);
   const mediaRequest = state.requests.find(
     ({ path }) => path === "/api/forum/media",
   );
@@ -1239,12 +1319,10 @@ test("two enabled accounts post different articles and a third does not duplicat
     /开源模型发布新的多模态能力更新/u,
   );
   assert.notEqual(first.state.posts[0].content, second.state.posts[0].content);
-  assert.equal(
-    [first.state.posts[0], second.state.posts[0]].some(({ content }) =>
-      /ithome\.com|来源：|原文：|生成方式：/u.test(content),
-    ),
-    false,
-  );
+  for (const [index, post] of [first.state.posts[0], second.state.posts[0]].entries()) {
+    assert.ok(post.content.includes(`来源：IT之家\n原文：${articles[index].url}`));
+    assert.match(post.content, /生成方式：.*RSS.*配图/u);
+  }
   assert.deepEqual(news.calls[0].excludeUrls, []);
   assert.ok(
     news.calls[1].excludeUrls.includes(
@@ -1253,7 +1331,7 @@ test("two enabled accounts post different articles and a third does not duplicat
   );
 
   const thirdResult = await third.plugin.auth.checkin(() => accounts[2]);
-  assert.equal(thirdResult.outcome, "failed");
+  assert.equal(thirdResult.outcome, "claimed");
   assert.match(thirdResult.message, /未上传|可选 AI 资讯/);
   assert.equal(third.state.posts.length, 0);
   assert.equal(third.state.media.length, 0);
@@ -1275,8 +1353,8 @@ test("a chest request lost after commit is read back before remaining chances co
   const { plugin, state } = setup({ activityOn: true });
   state.drawError = "after-commit";
   const first = await plugin.auth.checkin(() => account);
-  assert.equal(first.outcome, "failed");
-  assert.equal(Object.hasOwn(first, "until"), false);
+  assert.equal(first.outcome, "claimed");
+  assert.equal(first.until, RESET);
   assert.equal(state.raffleDraws.length, 1);
 
   state.drawError = "";
@@ -1286,11 +1364,27 @@ test("a chest request lost after commit is read back before remaining chances co
   assert.equal(state.posts.length, 1);
 });
 
+test("Z币 settlement response without a draw never starts another draw", async () => {
+  const { plugin, state } = setup({ activityOn: true });
+  state.drawSettlement = true;
+  const checked = await plugin.auth.checkin(() => account);
+  assert.equal(state.raffleDraws.length, 0);
+  assert.equal(
+    state.requests.filter(({ path }) => path === "/api/forum/raffle/draw").length,
+    1,
+  );
+  assert.match(checked.message, /仅返回结算信息/);
+  assert.equal(checked.outcome, "claimed");
+  assert.equal(state.requests.at(-1).path, "/api/forum/raffle");
+  await plugin.auth.checkin(() => account);
+  assert.equal(state.drawsUsed, 1);
+});
+
 test("a pending post is never duplicated and later-approved chances are still drawn", async () => {
   const { plugin, state } = setup({ activityOn: true });
   state.postStatus = "PENDING";
   const first = await plugin.auth.checkin(() => account);
-  assert.equal(first.outcome, "failed");
+  assert.equal(first.outcome, "claimed");
   assert.equal(state.posts.length, 1);
   assert.equal(state.raffleDraws.length, 1);
 

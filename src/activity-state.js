@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
+  link,
   mkdir,
   open,
   readFile,
@@ -7,6 +8,7 @@ import {
   rename,
   stat,
   unlink,
+  writeFile,
 } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { ZenshiError } from "./api.js";
@@ -41,30 +43,80 @@ async function readJSON(path, missingValue) {
   try {
     return JSON.parse(text);
   } catch {
-    throw new ZenshiError("每日任务状态文件损坏，已停止自动写入");
+    throw blockedError("每日任务状态文件损坏，已停止自动写入");
   }
 }
 
-async function atomicJSON(path, value) {
-  const suffix = `${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
+function blockedError(message) {
+  const error = new ZenshiError(message);
+  error.blocked = true;
+  return error;
+}
+
+const PHASES = {
+  post: new Set([
+    "preparing",
+    "uploading",
+    "uploaded",
+    "prepare_failed",
+    "submitting",
+    "uncertain",
+    "complete",
+    "rejected",
+  ]),
+  draw: new Set(["drawing", "uncertain", "complete", "waiting", "failed"]),
+};
+
+function validActivityState(state, day, kind) {
+  return (
+    state &&
+    typeof state === "object" &&
+    !Array.isArray(state) &&
+    state.version === 1 &&
+    state.day === day &&
+    state.kind === kind &&
+    PHASES[kind].has(state.phase)
+  );
+}
+
+async function readActivityState(path, day, kind) {
+  const state = await readJSON(path, undefined);
+  if (state === undefined) return null;
+  if (!validActivityState(state, day, kind))
+    throw blockedError("每日任务状态格式无效，已停止自动写入");
+  return state;
+}
+
+async function atomicJSON(path, value, { exclusive = false } = {}) {
+  const suffix = `${process.pid}-${Date.now()}-${randomBytes(12).toString("hex")}`;
   const temporary = `${path}.${suffix}.tmp`;
+  const contents = `${JSON.stringify(value, null, 2)}\n`;
+  let cleanup = true;
   try {
-    let file;
     try {
-      file = await open(temporary, "wx", 0o600);
-      await file.writeFile(`${JSON.stringify(value, null, 2)}\n`);
-      await file.sync();
-    } finally {
-      await file?.close();
+      await writeFile(temporary, contents, {
+        flag: "wx",
+        mode: 0o600,
+        flush: true,
+      });
+    } catch (error) {
+      if (error?.code === "EEXIST") cleanup = false;
+      throw error;
     }
-    await rename(temporary, path);
-  } catch (error) {
+    if (!exclusive) {
+      await rename(temporary, path);
+      cleanup = false;
+      return true;
+    }
     try {
-      await unlink(temporary);
-    } catch {
-      /* best-effort cleanup */
+      await link(temporary, path);
+      return true;
+    } catch (error) {
+      if (error?.code === "EEXIST") return false;
+      throw error;
     }
-    throw error;
+  } finally {
+    if (cleanup) await unlink(temporary).catch(() => {});
   }
 }
 
@@ -153,47 +205,43 @@ export function createActivityStore(directory) {
       const path = dayPath(accountId, day, kind);
       const now = Date.now();
       const record = {
-        version: 1,
-        day,
-        kind,
-        phase: "preparing",
         createdAt: now,
         updatedAt: now,
         ...initial,
+        version: 1,
+        day,
+        kind,
+        phase: initial?.phase ?? (kind === "draw" ? "drawing" : "preparing"),
       };
+      if (!validActivityState(record, day, kind))
+        throw new ZenshiError("每日任务初始状态无效，未执行");
       try {
-        const file = await open(path, "wx", 0o600);
-        try {
-          await file.writeFile(`${JSON.stringify(record, null, 2)}\n`);
-          await file.sync();
-        } finally {
-          await file.close();
-        }
-        return { created: true, state: record };
-      } catch (error) {
-        if (error?.code !== "EEXIST")
-          throw new ZenshiError("无法锁定今日任务，未执行");
+        if (await atomicJSON(path, record, { exclusive: true }))
+          return { created: true, state: record };
+      } catch {
+        throw new ZenshiError("无法锁定今日任务，未执行");
       }
-      const state = await readJSON(path, null);
-      if (!state || typeof state !== "object")
-        throw new ZenshiError("每日任务状态格式无效，已停止自动写入");
+      const state = await readActivityState(path, day, kind);
+      if (!state) throw blockedError("每日任务状态缺失，已停止自动写入");
       return { created: false, state };
     },
 
     async read(accountId, day, kind) {
-      return readJSON(dayPath(accountId, day, kind), null);
+      return readActivityState(dayPath(accountId, day, kind), day, kind);
     },
 
     async update(accountId, day, kind, patch) {
       const path = dayPath(accountId, day, kind);
-      const current = await readJSON(path, null);
-      if (!current || typeof current !== "object")
+      const current = await readActivityState(path, day, kind);
+      if (!current)
         throw new ZenshiError("今日任务尚未锁定，未更新状态");
       const next = {
         ...current,
         ...(patch && typeof patch === "object" ? patch : {}),
         updatedAt: Date.now(),
       };
+      if (!validActivityState(next, day, kind))
+        throw blockedError("每日任务状态格式无效，已停止自动写入");
       try {
         await atomicJSON(path, next);
       } catch {
@@ -204,7 +252,7 @@ export function createActivityStore(directory) {
 
     async release(accountId, day, kind, phases) {
       const path = dayPath(accountId, day, kind);
-      const current = await readJSON(path, null);
+      const current = await readActivityState(path, day, kind);
       if (!current) return false;
       const allowed = new Set(Array.isArray(phases) ? phases : []);
       if (!allowed.has(current.phase)) return false;
@@ -274,18 +322,23 @@ export function createActivityStore(directory) {
         claimedAt: Date.now(),
       };
       try {
-        const file = await open(path, "wx", 0o600);
-        try {
-          await file.writeFile(`${JSON.stringify(record, null, 2)}\n`);
-          await file.sync();
-        } finally {
-          await file.close();
-        }
-        return true;
-      } catch (error) {
-        if (error?.code === "EEXIST") return false;
+        if (await atomicJSON(path, record, { exclusive: true })) return true;
+      } catch {
         throw new ZenshiError("无法锁定今日 AI 资讯，未执行发帖");
       }
+      const existing = await readJSON(path, null);
+      if (
+        !existing ||
+        typeof existing !== "object" ||
+        Array.isArray(existing) ||
+        existing.version !== 1 ||
+        existing.day !== day ||
+        existing.url !== url ||
+        typeof existing.claimedAt !== "number" ||
+        !Number.isFinite(existing.claimedAt)
+      )
+        throw blockedError("今日 AI 资讯占用状态损坏，已停止自动写入");
+      return false;
     },
   };
 }

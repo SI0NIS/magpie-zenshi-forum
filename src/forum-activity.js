@@ -7,7 +7,6 @@ import {
 } from "./api.js";
 
 const MAX_DRAWS_PER_RUN = 20;
-const DRAW_RECONCILE_DELAY = 30 * 60_000;
 const SAFE_PRE_POST_PHASES = new Set([
   "preparing",
   "uploading",
@@ -87,18 +86,6 @@ function finalMessage(notes, fallback) {
     .join("");
 }
 
-function pendingDrawState(state, current, now) {
-  const pendingTotal = drawCount(state?.pendingTotalDraws);
-  if (pendingTotal === undefined) return { waiting: false };
-  const currentTotal = drawCount(current?.totalDraws);
-  if (currentTotal !== undefined && currentTotal > pendingTotal)
-    return { waiting: false, reconciled: true };
-  const pendingAt = Number(state?.pendingAt);
-  if (Number.isFinite(pendingAt) && now - pendingAt < DRAW_RECONCILE_DELAY)
-    return { waiting: true };
-  return { waiting: false, cooldownElapsed: true };
-}
-
 export function createDailyActivity({
   api,
   store,
@@ -127,7 +114,7 @@ export function createDailyActivity({
     return {
       enabled: next,
       message: next
-        ? "已为本账户开启每日 AI 资讯发帖与免费点数宝箱。还需在 Magpie 中打开 Zenshi 每日签到，调度时才会执行。"
+        ? "已为本账户开启每日 AI 快讯发帖与免费 Z币宝箱。还需在 Magpie 中打开 Zenshi 每日签到，调度时才会执行。"
         : "已为本账户关闭每日 AI 资讯发帖与自动宝箱。",
     };
   }
@@ -170,6 +157,10 @@ export function createDailyActivity({
     signal,
     notes,
   }) {
+    if (typeof raffle.today.longImagePost !== "boolean") {
+      addNote(notes, "无法确认今日长帖状态，未发帖");
+      return { cookie, wrote: false, retry: false };
+    }
     if (raffle.today.longImagePost === true) {
       addNote(notes, "AI 资讯带图任务今日已完成");
       return { cookie, wrote: false, retry: false };
@@ -431,18 +422,17 @@ export function createDailyActivity({
     return begun;
   }
 
-  async function reconcileDrawState(state, current, notes) {
-    const pendingState = pendingDrawState(state, current, now());
-    if (pendingState.waiting) {
+  function reconcileDrawState(state, current, notes) {
+    if (state.pendingTotalDraws === undefined && state.phase !== "uncertain")
+      return { waiting: false };
+    const previous = drawCount(state.pendingChances);
+    if (previous === undefined || current.chancesAvailable >= previous) {
       return {
         waiting: true,
         message: "上次宝箱请求结果未知；等待战报回读，本时段不重复抽取",
       };
     }
-    if (pendingState.reconciled)
-      addNote(notes, "已回读确认上一笔宝箱请求已消耗机会");
-    else if (pendingState.cooldownElapsed)
-      addNote(notes, "上一笔宝箱请求在冷却后仍未出现，继续核对剩余机会");
+    addNote(notes, "已回读确认本账户宝箱机会减少");
     return { waiting: false };
   }
 
@@ -470,7 +460,7 @@ export function createDailyActivity({
     cookie = refreshed.cookie;
     raffle = refreshed.raffle;
     if (!activeRaffle(raffle)) {
-      addNote(notes, "点数宝箱当前未开放");
+      addNote(notes, "Z币宝箱当前未开放");
       return { cookie, drew: false, retry: false };
     }
     const initialChances = drawCount(raffle.chancesAvailable);
@@ -509,7 +499,7 @@ export function createDailyActivity({
         return { cookie, drew: false, retry: false };
       }
       if (drawState.phase === "uncertain" || drawState.phase === "drawing") {
-        const reconciled = await reconcileDrawState(
+        const reconciled = reconcileDrawState(
           drawState,
           raffle,
           notes,
@@ -590,7 +580,13 @@ export function createDailyActivity({
           };
         }
         const total = drawCount(verified.raffle.totalDraws);
-        if (total === undefined || total <= baseline) {
+        const chances = drawCount(verified.raffle.chancesAvailable);
+        if (
+          total === undefined ||
+          total <= baseline ||
+          chances === undefined ||
+          chances >= remaining
+        ) {
           await stateUpdate(auth.accountId, day, "draw", {
             phase: "uncertain",
             uncertainAt: now(),
@@ -605,11 +601,10 @@ export function createDailyActivity({
         current = verified.raffle;
         baselineTotal = total;
         remaining = drawCount(current.chancesAvailable) ?? remaining;
-        const reconciledCount = Math.max(1, total - baseline);
-        draws += reconciledCount;
-        drawnThisRun += reconciledCount;
-        unknownDraws += reconciledCount;
-        addNote(notes, "宝箱请求超时，但战报已确认本次机会被消耗");
+        draws += 1;
+        drawnThisRun += 1;
+        unknownDraws += 1;
+        addNote(notes, "宝箱请求中断，本账户机会已减少，奖励待核对");
         drawState = await stateUpdate(auth.accountId, day, "draw", {
           phase: "drawing",
           baselineTotalDraws: total,
@@ -623,15 +618,20 @@ export function createDailyActivity({
       }
 
       if (!validDraw(response)) {
+        const settlement = !response?.draw && Boolean(response?.settlement);
+        const refreshed = await loadRaffle(cookie, signal).catch(() => null);
         await stateUpdate(auth.accountId, day, "draw", {
-          phase: "uncertain",
+          phase: "failed",
+          remainingAfter: drawCount(refreshed?.raffle.chancesAvailable),
           uncertainAt: now(),
         }).catch(() => {});
         return {
           cookie,
           drew,
           retry: false,
-          message: "宝箱响应格式不符，本日不重复抽取",
+          message: settlement
+            ? "Z币宝箱仅返回结算信息，奖励未确认，今日不再抽取"
+            : "宝箱响应格式不符，今日不再抽取",
         };
       }
 
@@ -657,7 +657,13 @@ export function createDailyActivity({
         ? current.recentDraws.map((row) => row?.id)
         : [];
       const total = drawCount(current.totalDraws);
-      if (!ids.includes(draw.id) && (total === undefined || total <= baseline)) {
+      const chances = drawCount(current.chancesAvailable);
+      if (
+        seenDrawIds.has(draw.id) ||
+        chances === undefined ||
+        chances >= remaining ||
+        (!ids.includes(draw.id) && (total === undefined || total <= baseline))
+      ) {
         await stateUpdate(auth.accountId, day, "draw", {
           phase: "uncertain",
           uncertainAt: now(),
@@ -711,8 +717,8 @@ export function createDailyActivity({
       addNote(
         notes,
         unknownDraws > 0
-          ? `宝箱开启 ${draws} 次，确认 ${points} 点数；其中 ${unknownDraws} 次结果以战报为准`
-          : `宝箱开启 ${draws} 次，确认获得 ${points} 点数`,
+          ? `Z币宝箱开启 ${draws} 次，确认 ${points} Z币；其中 ${unknownDraws} 次结果以账户剩余机会回读为准`
+          : `Z币宝箱开启 ${draws} 次，确认获得 ${points} Z币`,
       );
     if (remaining > 0 && limit === MAX_DRAWS_PER_RUN)
       addNote(
@@ -735,6 +741,18 @@ export function createDailyActivity({
     let wrote = false;
     let drew = false;
     let awaitingPost = false;
+
+    try {
+      await Promise.all(["post", "draw"].map((kind) => store.read(accountId, day, kind)));
+    } catch (error) {
+      return {
+        outcome: "failed",
+        retry: false,
+        message: error?.blocked
+          ? "今日论坛记录损坏，已保留原件，暂停发帖和抽箱；明日使用新记录"
+          : "无法检查今日论坛记录，已暂停发帖和抽箱",
+      };
+    }
 
     let initial;
     try {
